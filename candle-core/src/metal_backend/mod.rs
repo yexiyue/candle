@@ -921,6 +921,48 @@ impl BackendStorage for MetalStorage {
         let padding = params.padding;
         let k_size = params.k_size;
         let l_out = (dims[2] + 2 * padding - dilation * (k_size - 1) - 1) / stride + 1;
+        // Shared-tap single-channel fast path (anti-aliased FIR filters):
+        // every output element is one small K-tap dot product, so the im2col
+        // materialization plus batched matmul of the generic path only adds
+        // memory traffic and tiny per-row GEMMs.
+        let k_dims = kernel_l.shape().dims();
+        if padding == 0
+            && self.dtype == DType::F32
+            && dims[1] == 1
+            && k_dims[0] == 1
+            && k_dims[1] == 1
+            && k_size <= 64
+            && layout.is_contiguous()
+            && kernel_l.is_contiguous()
+        {
+            let dst_el = dims[0] * l_out;
+            let dst = self
+                .device
+                .new_buffer_builder()
+                .with_size_for(dst_el, self.dtype)
+                .with_label("conv1d_shared")
+                .build()?;
+            let encoder = self.device.command_encoder()?;
+            let src = buffer_o(&self.buffer, layout, self.dtype);
+            let kbuf = buffer_o(&kernel.buffer, kernel_l, kernel.dtype());
+            candle_metal_kernels::call_conv1d_shared(
+                &self.device.device,
+                &encoder,
+                &self.device.kernels,
+                "conv1d_shared_f32",
+                l_out,
+                (k_size, stride, dilation),
+                dims,
+                strides,
+                kernel_l.stride(),
+                src,
+                kbuf,
+                &dst,
+            )
+            .map_err(MetalError::from)?;
+            drop(encoder);
+            return Ok(Self::new(dst, device, dst_el, self.dtype));
+        }
         let dst_el = dims[0] * l_out * dims[1] * k_size;
         let dst = self
             .device
@@ -1871,6 +1913,48 @@ impl BackendStorage for MetalStorage {
                         );
                     }
                 }
+                // Rank-4 transpose(1,2) views of contiguous tensors: dims
+                // (b, x1, x2, d), strides (x1*x2*d, d, x1*d, 1) — the
+                // attention (B,T,H,D) <-> (B,H,T,D) materializations. Rows
+                // of `d` contiguous elements exist in the source, so a
+                // row-chunk copy beats the element-wise strided gather. The
+                // kernel reads exactly the offsets the checked strides
+                // imply, so any layout matching the signature is handled
+                // correctly.
+                if ndim == 4
+                    && self.dtype == DType::F32
+                    && dst.dtype() == DType::F32
+                    && dst_offset.is_multiple_of(4)
+                    && src_l.start_offset().is_multiple_of(4)
+                {
+                    let dims = src_shape.dims();
+                    let (d0, d1, d2, d3) = (dims[0], dims[1], dims[2], dims[3]);
+                    if strides[3] == 1
+                        && strides[2] == d1 * d3
+                        && strides[1] == d3
+                        && strides[0] == d1 * d2 * d3
+                        && d3 % 4 == 0
+                    {
+                        let encoder = self.device.command_encoder()?;
+                        candle_metal_kernels::call_transpose2_contiguous(
+                            &self.device.device,
+                            &encoder,
+                            &self.device.kernels,
+                            candle_metal_kernels::unary::transpose2::F32,
+                            d0 * d1 * d2,
+                            d3,
+                            d2,
+                            strides[0],
+                            strides[2],
+                            src_l.start_offset() * self.dtype.size_in_bytes(),
+                            dst_offset * dst.dtype.size_in_bytes(),
+                            &self.buffer,
+                            &dst.buffer,
+                        )
+                        .map_err(MetalError::from)?;
+                        return Ok(());
+                    }
+                }
             }
             let kernel_name = match self.dtype {
                 DType::F32 => candle_metal_kernels::unary::strided::copy::FLOAT,
@@ -1955,6 +2039,59 @@ impl MetalStorage {
             (false, false, false, true) => kernel_name(op, &self.dtype, "_lstrided"),
             (false, false, false, false) => kernel_name(op, &self.dtype, "_strided"),
         };
+
+        // Broadcast fast path: a contiguous lhs with a row-broadcast rhs
+        // ((B,1,D)->(B,T,D) modulation/gating) or a pure bias broadcast
+        // ((D,)->(B,T,D)). The rhs element index collapses to
+        // `(i / group_len) * src_stride + i % block_len`, replacing the
+        // generic per-element multi-dim div/mod of the strided kernel. The
+        // kernel reads exactly the offsets the checked strides imply.
+        if !lhs_is_scalar
+            && !rhs_is_scalar
+            && lhs_contiguous
+            && !rhs_contiguous
+            && self.dtype == DType::F32
+            && dtype == self.dtype
+            && shape.dims().len() == 3
+            && rhs_l.shape().dims() == shape.dims()
+        {
+            let dims = shape.dims();
+            let (_, d1, d2) = (dims[0], dims[1], dims[2]);
+            let strides = rhs_l.stride();
+            let params = if strides[2] == 1 && strides[1] == 0 && strides[0] % d2 == 0 && d1 > 1 {
+                // (block_len, group_len, src_stride); src_stride may exceed
+                // d2 when the rhs is a narrow view (e.g. a slice of a
+                // modulation tensor).
+                Some((d2, d1 * d2, strides[0]))
+            } else if strides[2] % d2 == 0 && strides[1] == 0 && strides[0] == 0 {
+                Some((d2, el_count, strides[2]))
+            } else {
+                None
+            };
+            if let Some((block_len, group_len, src_stride)) = params {
+                let buffer = device
+                    .new_buffer_builder()
+                    .with_size_for(el_count, dtype)
+                    .with_label(op)
+                    .build()?;
+                candle_metal_kernels::call_binary_rbcast(
+                    &device.device,
+                    &encoder,
+                    &device.kernels,
+                    format!("{op}_f32_rbcast"),
+                    self.dtype.size_in_bytes(),
+                    el_count,
+                    block_len,
+                    group_len,
+                    src_stride,
+                    lhs,
+                    rhs,
+                    &buffer,
+                )
+                .map_err(MetalError::from)?;
+                return Ok(Self::new(buffer, device.clone(), el_count, dtype));
+            }
+        }
 
         let buffer = if kernel == contiguous_kernel {
             let buffer = device
@@ -2374,4 +2511,323 @@ fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
     assert!(!ptr.is_null());
     let slice = unsafe { std::slice::from_raw_parts(ptr, n) };
     slice.to_vec()
+}
+
+#[cfg(test)]
+mod conv1d_tests {
+    use crate::{Device, Tensor};
+
+    /// The fused shared-tap single-channel fast path must match the generic
+    /// conv1d on the anti-aliased-FIR shapes: a batch of `(b, 1, l)` rows
+    /// against one `(1, 1, k)` kernel with valid padding, stride 1 or 2.
+    /// GPU tests share one Metal device/stream, so run single threaded.
+    #[test]
+    #[ignore = "requires a Metal device; run with --test-threads=1"]
+    fn conv1d_shared_matches_cpu_reference() {
+        let device = Device::new_metal(0).unwrap();
+        let cpu = Device::Cpu;
+        let mut state = 0x00C0_FFEE_u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((state >> 16) as f32 / 32768.0 - 1.0) * 2.0
+        };
+        for (b, l, k, stride) in [
+            (1usize, 502usize, 12usize, 2usize),
+            (768, 1978, 12, 2),
+            (48, 62986, 12, 2),
+            (96, 31498, 6, 1),
+            (17, 997, 1, 1),
+            (3, 610, 64, 2),
+        ] {
+            let xs: Vec<f32> = (0..b * l).map(|_| next()).collect();
+            let ks: Vec<f32> = (0..k).map(|_| next()).collect();
+            let out_m = Tensor::from_vec(xs.clone(), (b, 1, l), &device)
+                .unwrap()
+                .conv1d(
+                    &Tensor::from_vec(ks.clone(), (1, 1, k), &device).unwrap(),
+                    0,
+                    stride,
+                    1,
+                    1,
+                )
+                .unwrap();
+            let want = Tensor::from_vec(xs, (b, 1, l), &cpu)
+                .unwrap()
+                .conv1d(
+                    &Tensor::from_vec(ks, (1, 1, k), &cpu).unwrap(),
+                    0,
+                    stride,
+                    1,
+                    1,
+                )
+                .unwrap()
+                .to_vec3::<f32>()
+                .unwrap();
+            let flatten =
+                |v: Vec<Vec<Vec<f32>>>| -> Vec<f32> { v.into_iter().flatten().flatten().collect() };
+            let got: Vec<f32> = flatten(out_m.to_device(&cpu).unwrap().to_vec3::<f32>().unwrap());
+            let want: Vec<f32> = flatten(want);
+            assert_eq!(got.len(), want.len());
+            let mut max_abs = 0f32;
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert!(g.is_finite());
+                max_abs = max_abs.max((g - w).abs());
+            }
+            assert!(
+                max_abs <= 1e-5,
+                "b={b} l={l} k={k} stride={stride} max_abs={max_abs}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod transpose2_copy_tests {
+    use crate::{Device, Tensor};
+
+    /// The transpose(1,2)-view contiguous fast path must produce exactly the
+    /// same bytes as the CPU contiguous path: it is a pure copy with no
+    /// arithmetic, so any difference is a dispatch or offset bug. Covers
+    /// both directions of the attention (B,T,H,D) <-> (B,H,T,D) pattern.
+    /// GPU tests share one Metal device/stream, so run single threaded.
+    #[test]
+    #[ignore = "requires a Metal device; run with --test-threads=1"]
+    fn transpose2_contiguous_matches_cpu_bitwise() {
+        let device = Device::new_metal(0).unwrap();
+        let cpu = Device::Cpu;
+        let mut state = 0x00C0_FFEE_u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((state >> 16) as f32 / 32768.0 - 1.0) * 2.0
+        };
+        for (b, t, h, d) in [
+            (2usize, 512usize, 16usize, 64usize), // cv3 streaming attention shape
+            (2usize, 128usize, 16usize, 64usize),
+            (1usize, 1024usize, 8usize, 64usize), // IndexTTS DiT shape
+            (1usize, 492usize, 8usize, 64usize),
+            (3usize, 7usize, 5usize, 8usize),
+            (2usize, 25usize, 16usize, 64usize),
+            (1usize, 1usize, 1usize, 4usize),
+        ] {
+            let n = b * t * h * d;
+            let xs: Vec<f32> = (0..n).map(|_| next()).collect();
+            for swap in [false, true] {
+                let (sa, sb) = if swap { (h, t) } else { (t, h) };
+                let src = Tensor::from_vec(xs.clone(), (b, sa, sb, d), &device).unwrap();
+                let view = src.transpose(1, 2).unwrap();
+                let got: Vec<f32> = view
+                    .contiguous()
+                    .unwrap()
+                    .to_device(&cpu)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1()
+                    .unwrap();
+                let want: Vec<f32> = Tensor::from_vec(xs.clone(), (b, sa, sb, d), &cpu)
+                    .unwrap()
+                    .transpose(1, 2)
+                    .unwrap()
+                    .contiguous()
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1()
+                    .unwrap();
+                assert_eq!(got.len(), want.len());
+                for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                    if g.to_bits() != w.to_bits() {
+                        let r = i / d;
+                        let c = (i % d) / 4;
+                        eprintln!(
+                            "MISMATCH b={b} t={t} h={h} d={d} swap={swap} flat={i} row={r} chunk={c} got={g} want={w}"
+                        );
+                        panic!("bit mismatch b={b} t={t} h={h} d={d} swap={swap}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod binary_rbcast_tests {
+    use crate::{Device, Tensor};
+
+    /// The broadcast fast path must produce exactly the same bytes as the
+    /// CPU broadcast path: it is elementwise with no reductions, and its rhs
+    /// indexing is a direct collapse of the checked broadcast strides.
+    /// GPU tests share one Metal device/stream, so run single threaded.
+    #[test]
+    #[ignore = "requires a Metal device; run with --test-threads=1"]
+    fn binary_rbcast_matches_cpu_bitwise() {
+        let device = Device::new_metal(0).unwrap();
+        let cpu = Device::Cpu;
+        let mut state = 0x00C0_FFEE_u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((state >> 16) as f32 / 32768.0 - 1.0) * 2.0
+        };
+        for (b, t, d) in [
+            (2usize, 534usize, 1024usize), // gating/modulation shape
+            (2usize, 128usize, 1024usize),
+            (1usize, 97usize, 64usize),
+            (3usize, 7usize, 8usize),
+        ] {
+            // Case A: (B,1,D) rhs broadcast over the middle dim.
+            let n = b * t * d;
+            let lhs: Vec<f32> = (0..n).map(|_| next()).collect();
+            let rhs: Vec<f32> = (0..b * d).map(|_| next()).collect();
+            for op in ["mul", "add"] {
+                let got = {
+                    let l = Tensor::from_vec(lhs.clone(), (b, t, d), &device).unwrap();
+                    let r = Tensor::from_vec(rhs.clone(), (b, 1, d), &device)
+                        .unwrap()
+                        .broadcast_as((b, t, d))
+                        .unwrap();
+                    let out = match op {
+                        "mul" => l.mul(&r).unwrap(),
+                        _ => l.add(&r).unwrap(),
+                    };
+                    out.to_device(&cpu)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                };
+                let want = {
+                    let l = Tensor::from_vec(lhs.clone(), (b, t, d), &cpu).unwrap();
+                    let r = Tensor::from_vec(rhs.clone(), (b, 1, d), &cpu)
+                        .unwrap()
+                        .broadcast_as((b, t, d))
+                        .unwrap();
+                    let out = match op {
+                        "mul" => l.mul(&r).unwrap(),
+                        _ => l.add(&r).unwrap(),
+                    };
+                    out.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+                };
+                for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                    assert!(
+                        g.to_bits() == w.to_bits(),
+                        "caseA b={b} t={t} d={d} op={op} at {i}: {g} vs {w}"
+                    );
+                }
+            }
+            // Case A': rhs is a narrow view (stride 6*D) of a modulation
+            // tensor, broadcast over the middle dim.
+            let wide: Vec<f32> = (0..b * 6 * d).map(|_| next()).collect();
+            let got = {
+                let l = Tensor::from_vec(lhs.clone(), (b, t, d), &device).unwrap();
+                let r = Tensor::from_vec(wide.clone(), (b, 1, 6 * d), &device)
+                    .unwrap()
+                    .narrow(2, d, d)
+                    .unwrap()
+                    .broadcast_as((b, t, d))
+                    .unwrap();
+                l.mul(&r)
+                    .unwrap()
+                    .to_device(&cpu)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            };
+            let want = {
+                let l = Tensor::from_vec(lhs.clone(), (b, t, d), &cpu).unwrap();
+                let r = Tensor::from_vec(wide, (b, 1, 6 * d), &cpu)
+                    .unwrap()
+                    .narrow(2, d, d)
+                    .unwrap()
+                    .broadcast_as((b, t, d))
+                    .unwrap();
+                l.mul(&r)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            };
+            for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    g.to_bits() == w.to_bits(),
+                    "caseA-narrow b={b} t={t} d={d} at {i}: {g} vs {w}"
+                );
+            }
+            // Case C: (D,) bias broadcast over both leading dims.
+            let bias: Vec<f32> = (0..d).map(|_| next()).collect();
+            let got = {
+                let l = Tensor::from_vec(lhs.clone(), (b, t, d), &device).unwrap();
+                let r = Tensor::from_vec(bias.clone(), d, &device)
+                    .unwrap()
+                    .broadcast_as((b, t, d))
+                    .unwrap();
+                l.mul(&r)
+                    .unwrap()
+                    .to_device(&cpu)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            };
+            let want = {
+                let l = Tensor::from_vec(lhs, (b, t, d), &cpu).unwrap();
+                let r = Tensor::from_vec(bias, d, &cpu)
+                    .unwrap()
+                    .broadcast_as((b, t, d))
+                    .unwrap();
+                l.mul(&r)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            };
+            for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    g.to_bits() == w.to_bits(),
+                    "caseC b={b} t={t} d={d} at {i}: {g} vs {w}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod binary_rbcast_timing {
+    use crate::{Device, Tensor};
+
+    #[test]
+    #[ignore = "requires a Metal device; run with --test-threads=1"]
+    fn broadcast_mul_stage_timing() {
+        let device = Device::new_metal(0).unwrap();
+        let (b, t, d) = (2usize, 534usize, 1024usize);
+        let lhs = Tensor::randn(0f32, 1f32, (b, t, d), &device).unwrap();
+        let wide = Tensor::randn(0f32, 1f32, (b, 1, 6 * d), &device).unwrap();
+        let gate_view = wide.narrow(2, d, d).unwrap();
+        let row = Tensor::randn(0f32, 1f32, (b, 1, d), &device).unwrap();
+        let bias = Tensor::randn(0f32, 1f32, d, &device).unwrap();
+        let stage = |name: &str, f: &mut dyn FnMut() -> Result<Tensor, crate::Error>| {
+            for _ in 0..10 {
+                std::mem::drop(f().unwrap());
+            }
+            device.synchronize().unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                std::mem::drop(f().unwrap());
+            }
+            device.synchronize().unwrap();
+            eprintln!(
+                "{name}: {:.4} ms/op",
+                start.elapsed().as_secs_f64() / 100.0 * 1e3
+            );
+        };
+        stage("bmul_rowview", &mut || lhs.broadcast_mul(&gate_view));
+        stage("bmul_row", &mut || lhs.broadcast_mul(&row));
+        stage("bmul_bias", &mut || lhs.broadcast_mul(&bias));
+        stage("add_sameshape", &mut || lhs.broadcast_add(&lhs));
+    }
 }
