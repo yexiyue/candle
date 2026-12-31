@@ -160,6 +160,12 @@ pub fn scoped_exec_mode(mode: ExecMode) -> ExecModeGuard {
     ExecModeGuard { prev }
 }
 
+pub(super) fn prefer_host_conv(dev: &VulkanDevice) -> bool {
+    NATIVE_OVERRIDE.load(Ordering::Relaxed) == 0
+        && env_native().is_none()
+        && super::qgpu::nvidia_host_memory(dev.ctx())
+}
+
 pub(super) fn conv_enabled(dev: &VulkanDevice) -> bool {
     match NATIVE_OVERRIDE.load(Ordering::Relaxed) {
         1 => true,
@@ -929,6 +935,20 @@ pub(crate) fn run_with_flops(
     if groups.contains(&0) {
         return Ok(());
     }
+    let binds = storage_bindings(dev, buffers)?;
+    let op = Op::Dispatch {
+        kernel: k,
+        binds,
+        push: push.into(),
+        groups,
+    };
+    run_ops_with_flops(dev, &[op], est_flops)
+}
+
+pub(super) fn storage_bindings(
+    dev: &VulkanDevice,
+    buffers: &[&VulkanStorage],
+) -> Result<Vec<Bind>> {
     let mut binds = Vec::with_capacity(buffers.len());
     for b in buffers {
         if !std::ptr::eq(dev.ctx(), b.device.ctx()) {
@@ -940,13 +960,7 @@ pub(crate) fn run_with_flops(
             range: b.capacity_bytes.max(4).next_multiple_of(4) as u64,
         });
     }
-    let op = Op::Dispatch {
-        kernel: k,
-        binds,
-        push: push.into(),
-        groups,
-    };
-    run_ops_with_flops(dev, &[op], est_flops)
+    Ok(binds)
 }
 
 pub(crate) type Bind = vk::DescriptorBufferInfo;

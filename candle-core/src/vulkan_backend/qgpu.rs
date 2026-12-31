@@ -3118,6 +3118,43 @@ fn host_route_ok(
     ok
 }
 
+/// Discrete NVIDIA with ordinary tensors mapped in system memory.
+/// Keep explicitly selected local memory and integrated devices on their existing paths.
+pub(super) fn nvidia_host_memory(ctx: &VulkanContext) -> bool {
+    ctx.vendor_id == 0x10de && is_discrete(ctx) && !unified(ctx)
+}
+
+/// Keep F16 activations packed across projections. On discrete devices, bind the
+/// cached local weight when available. The original buffer remains a valid input
+/// if the memory budget precludes a mirror. Both have the same layout and offsets.
+fn packed_product(
+    dev: &VulkanDevice,
+    kernel: &shaders::Kernel,
+    buffers: [&VulkanStorage; 3],
+    push: &[u8],
+    groups: [u32; 3],
+    flops: u64,
+) -> Result<()> {
+    let weight = buffers[1];
+    if !nvidia_host_memory(dev.ctx()) || weight.capacity_bytes < 32 << 10 {
+        return shaders::run_with_flops(dev, kernel, &buffers, push, groups, flops);
+    }
+    let Some(local) = mirror_of(weight, true) else {
+        return shaders::run_with_flops(dev, kernel, &buffers, push, groups, flops);
+    };
+    let mut binds = shaders::storage_bindings(dev, &buffers)?;
+    if local.size as u64 >= binds[1].range {
+        binds[1].buffer = local.buffer;
+    }
+    let op = Op::Dispatch {
+        kernel,
+        binds,
+        push: push.into(),
+        groups,
+    };
+    shaders::run_ops_with_flops(dev, &[op], flops)
+}
+
 pub(crate) fn dense_matmul(
     lhs: &VulkanStorage,
     rhs: &VulkanStorage,
@@ -3136,9 +3173,13 @@ pub(crate) fn dense_matmul(
     // (the path never depends on the batch size or on earlier calls).
     let fixed = shaders::exec_mode() == shaders::ExecMode::Gpu;
     let mixed_f32_p16 = lhs.dtype == DType::F32 && matches!(rhs.dtype, DType::BF16 | DType::F16);
+    let packed_discrete = !fixed
+        && nvidia_host_memory(dev.ctx())
+        && lhs.dtype == DType::F16
+        && rhs.dtype == DType::F16;
     let short_half = matches!(lhs.dtype, DType::F16 | DType::BF16)
         && rhs.dtype == lhs.dtype
-        && unified(dev.ctx())
+        && (packed_discrete || unified(dev.ctx()))
         && (1..=32).contains(&(b * m))
         && rhs.capacity_bytes >= (128 << 10);
     let worthwhile = fixed || short_half
@@ -3184,7 +3225,7 @@ pub(crate) fn dense_matmul(
     }
     // The first streaming decoder upsample is wide and stored [K,N].
     if !fixed
-        && unified(ctx)
+        && (packed_discrete || unified(ctx))
         && lhs.dtype == DType::F16
         && rhs.dtype == DType::F16
         && big_m == 4
@@ -3208,10 +3249,10 @@ pub(crate) fn dense_matmul(
         })?;
         let y = dev.alloc_buffer(4 * n, DType::F16)?;
         let args = push(&[n / 4, k / 4, lhs_l.start_offset() / 4, w_off / 4]);
-        shaders::run_with_flops(
+        packed_product(
             dev,
             &kernel,
-            &[lhs, rhs, &y],
+            [lhs, rhs, &y],
             &args,
             [(n / 256) as u32, 1, 1],
             (8 * n * k) as u64,
@@ -3221,7 +3262,7 @@ pub(crate) fn dense_matmul(
     // Direct packed products on unified memory avoid conversion dispatches
     // and avoid allocating F32 buffers for each autoregressive token.
     if !fixed
-        && unified(ctx)
+        && (packed_discrete || unified(ctx))
         && matches!(lhs.dtype, DType::F16 | DType::BF16)
         && rhs.dtype == lhs.dtype
         && n.is_multiple_of(8)
@@ -3247,18 +3288,17 @@ pub(crate) fn dense_matmul(
             })?;
         let out = dev.alloc_buffer(big_m * n, lhs.dtype)?;
         let args = push(&[n / 2, k / 4, lhs_l.start_offset() / 4, w_off / 4]);
-        shaders::run_with_flops(
+        packed_product(
             dev,
             &pipeline,
-            &[lhs, rhs, &out],
+            [lhs, rhs, &out],
             &args,
             [(n / 8) as u32, big_m as u32, 1],
             (2 * big_m * n * k) as u64,
         )?;
         return Ok(Some(out));
     }
-    // Keep both operands packed on shared memory. Discrete GPUs retain
-    // the device-local weight path. The 32x32 tile also handles partial N.
+    // The 32x32 packed tile also handles partial N.
     let tiled = big_m > 32
         && n.is_multiple_of(4)
         && k.is_multiple_of(32)
@@ -3272,7 +3312,7 @@ pub(crate) fn dense_matmul(
         && dev.limits().max_invocations >= 128
         && dev.limits().max_shared_memory >= 16 * 98 * 4;
     if !fixed
-        && unified(ctx)
+        && (packed_discrete || unified(ctx))
         && lhs.dtype == DType::F16
         && rhs.dtype == DType::F16
         // Longer batched projections also fit the packed path. Bound padded
@@ -3303,23 +3343,25 @@ pub(crate) fn dense_matmul(
             })?;
             let out = dev.alloc_kernel_output(big_m * n, DType::F16)?;
             let args = push(&[big_m, n, k, lhs_l.start_offset(), w_off]);
-            shaders::run_with_flops(
+            packed_product(
                 dev,
                 &pipeline,
-                &[lhs, rhs, &out],
+                [lhs, rhs, &out],
                 &args,
                 [n.div_ceil(32) as u32, big_m.div_ceil(32) as u32, 1],
                 (2 * big_m * n * k) as u64,
             )?;
             return Ok(Some(out));
         }
-        if let Some(out) = shaders::project(
-            (lhs, lhs_l.start_offset()),
-            (rhs, w_off),
-            None,
-            (big_m, n, k),
-        )? {
-            return Ok(Some(out));
+        if !packed_discrete {
+            if let Some(out) = shaders::project(
+                (lhs, lhs_l.start_offset()),
+                (rhs, w_off),
+                None,
+                (big_m, n, k),
+            )? {
+                return Ok(Some(out));
+            }
         }
         let pipeline = shaders::kernel(dev, "short_gemm_f16", 3, 20, || {
             include_str!("short_gemm.comp").to_owned()
@@ -3340,10 +3382,10 @@ pub(crate) fn dense_matmul(
             None
         };
         let args = push(&[big_m, n, k, lhs_l.start_offset(), w_off]);
-        shaders::run_with_flops(
+        packed_product(
             dev,
             &pipeline,
-            &[lhs, rhs, partial.as_ref().unwrap_or(&out)],
+            [lhs, rhs, partial.as_ref().unwrap_or(&out)],
             &args,
             [(n / 64) as u32, parts as u32, big_m.div_ceil(32) as u32],
             (2 * big_m * n * k) as u64,

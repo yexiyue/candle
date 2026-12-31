@@ -557,3 +557,49 @@ fn packed_history_matches_half_pairs_on_fractional_inputs() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn packed_speech_products_reuse_offset_weights() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    shaders::set_native_override(None);
+    // Exercise vector, split-K, tiled and partial tiles. Nonzero offsets
+    // must still address the original allocation after mirroring.
+    for (m, k, n) in [(1, 512, 256), (4, 512, 256), (22, 512, 256), (65, 512, 260)] {
+        let make = |rows| {
+            Tensor::from_vec(values((rows + 1) * k), (rows + 1, k), &dev)?
+                .to_dtype(DType::F16)?
+                .narrow(0, 1, rows)
+        };
+        let x = make(m)?;
+        let w = make(n)?.t()?;
+        let host = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+        let expected = host(&x)?.matmul(&host(&w)?)?.to_dtype(DType::F16)?;
+        let expected = expected.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        for _ in 0..2 {
+            let actual = x.matmul(&w)?;
+            assert_eq!(actual.dtype(), DType::F16);
+            assert_eq!(host(&actual)?.to_vec2::<f32>()?, expected, "rows={m}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn batch_one_audio_conv_matches_forced_shader() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    let x = Tensor::from_vec(values(32 * 37), (1, 32, 37), &dev)?;
+    let w = Tensor::from_vec(values(32 * 32 * 7), (32, 32, 7), &dev)?;
+    let run = || -> Result<_> {
+        Ok((
+            x.conv1d(&w, 3, 1, 1, 1)?.to_vec3::<f32>()?,
+            x.conv_transpose1d(&w, 3, 1, 2, 1, 1)?.to_vec3::<f32>()?,
+        ))
+    };
+    shaders::set_native_override(Some(true));
+    let reference = run();
+    shaders::set_native_override(None);
+    assert_eq!(run()?, reference?);
+    Ok(())
+}

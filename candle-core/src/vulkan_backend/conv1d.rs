@@ -170,6 +170,12 @@ pub(super) fn dispatch(
     let Some(group_count) = channels.checked_div(cin) else {
         return Ok(None);
     };
+    // Batch-one audio decoders repeatedly read F32 filters across PCIe.
+    // Let the existing host convolution handle those maps. Keep grouped
+    // kernels on GPU to avoid splitting them into per-channel host calls.
+    if batch == 1 && group_count == 1 && x.dtype == DType::F32 && shaders::prefer_host_conv(dev) {
+        return Ok(None);
+    }
     let (a, b, taps) = wl.shape().dims3()?;
     if !channels.is_multiple_of(cin)
         || (a, b)

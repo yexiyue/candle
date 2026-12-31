@@ -113,6 +113,7 @@ pub(crate) struct VulkanContext {
     slab_mode: u8,
     limits: Limits,
     name: String,
+    vendor_id: u32,
     device_type: vk::PhysicalDeviceType,
     rng: Mutex<(u64, rand::rngs::StdRng)>,
     /// Cleared after an unrecoverable dispatch error (e.g. device lost) so the
@@ -791,6 +792,7 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
         slab_mode,
         limits,
         name,
+        vendor_id: props.vendor_id,
         device_type: props.device_type,
         rng: Mutex::new((
             DEFAULT_SEED,
