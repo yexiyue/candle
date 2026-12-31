@@ -262,3 +262,15 @@ VoxCPM2 调优前，启用 Vulkan 的 `candle-core` 和 `candle-nn` 常规测试
 |2,1024,1024|11.20|11.06|10.83|11.06|0.001480|
 |1,1024,512|7.76|7.80|7.54|7.88|0.001767|
 |1,512,1024|10.70|10.65|10.53|10.63|0.001508|
+
+## 2027-01-01 · RTX 5070 上的 F32 音频卷积与 Q8 分派
+
+Windows 11 28000、驱动 621.47。只在协作矩阵检测通过的 NVIDIA 路径自动选择新卷积和支持子组交换的 Q8_0 GEMV。保留兼容内核，应用端仍需显式构建 Vulkan。
+
+- audio.comp 使用 8 × 8 工作组累加 32 通道 × 32 时间点，按步长相位分解转置卷积，使用 FP32。只处理单批、非分组、输入通道为 8 的倍数、输出通道为 32 的倍数、无额外 padding 的合格形状。原型中共享数组的双下标在本地 Naga 编译路径产生数值错误。改用一维数组和显式步长后，与 CPU 对照通过。回归测试同时覆盖通道尾部以外的时间尾块、膨胀卷积及转置卷积。
+- GPU 中间结果优先重用可映射显存池，较大且按四字节对齐的显存读回先通过传输命令复制到主机缓冲。该策略替代上一轮混合量化设备一律避免本地投影输出的方法。关闭 CANDLE_VULKAN_RESIDENT 同时关闭这个卷积路径，使用值 0。映射的 FP32 safetensors 大权重若目标为 FP16，符合条件时在上传前批量转换。
+- q8_shuffle.comp 保留 Q8_0 权重格式和五级归约顺序，使用子组异或交换。CANDLE_VULKAN_Q8_SHUFFLE=0 恢复旧内核并绕过重放。编译命令为 `glslang.exe -V --target-env vulkan1.2 -g0 q8_shuffle.comp -o q8_shuffle.spv`。模块 SHA256 为 `b0ed7459462211f781c6c59292788c173f3013c6d281a4d732cff69e13ff13d7`。
+- CANDLE_VULKAN_REPLAY=1 单独开启 Q8_0 矩阵向量分派的二级命令缓冲重放。仅缓存固定管线、四个原始缓冲绑定、相同推送常量和工作组数量的分派。输入输出传输和屏障留在主命令缓冲。每设备至多 768 项，独立描述符池，原始分配销毁后按代次失效，等前一批栅栏完成再回收。CANDLE_VULKAN_REPLAY_TRACE=1 以二的幂次报告命中。该路径需要额外输出传输，默认关闭。没有捕获整个推理图。
+- 使用 `cargo test -p candle-core --features vulkan --test vulkan_tts -- --ignored --test-threads=1`，分进程测试默认、重放和禁用协作矩阵的模式。q8_repeated_dispatch_reads_current_input_and_weights 覆盖跨批次更换输入和重建权重。使用相同可执行文件时，改变环境变量后必须重启进程。
+
+主命令缓冲复用已完成批次的描述符集。仅按绑定数复用，因为 Kernel::new 统一创建连续的计算阶段存储缓冲绑定。每批同一集合只写一次，栅栏完成并重置主命令缓冲后才复用。描述符池为两批预留空间，若不能再容纳完整一批则在批次开始前重置。连续更新约束见 [Vulkan VkWriteDescriptorSet](https://docs.vulkan.org/refpages/latest/refpages/source/VkWriteDescriptorSet.html#descriptorsets-updates-consecutive)。未启用重放时，已在本地显存且满足向量对齐的 Q8_0 GEMV 输入可直接绑定。

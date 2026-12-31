@@ -17,6 +17,8 @@ fn tts_convolutions_dispatch_and_match_reference() -> Result<()> {
             // padding, dilation, output padding. Includes depthwise and odd packed tails.
             for (batch, g, ci, co, len, k, s, p, d, op) in [
                 (1, 1, 3, 5, 17, 3, 1, 1, 1, 0),
+                (1, 1, 8, 32, 37, 3, 1, 0, 2, 0),
+                (1, 1, 16, 64, 17, 6, 3, 0, 1, 0),
                 (2, 2, 3, 2, 13, 4, 2, 2, 2, 1),
                 (1, 5, 1, 1, 23, 5, 1, 4, 2, 0),
                 (1, 1, 32, 16, 129, 8, 4, 2, 1, 0),
@@ -647,6 +649,46 @@ fn large_projection_outputs_survive_scratch_reuse() -> Result<()> {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(err < 0.001, "max error {err}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA Vulkan device, run also with CANDLE_VULKAN_REPLAY=1"]
+fn q8_repeated_dispatch_reads_current_input_and_weights() -> Result<()> {
+    use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+    use candle_core::Module;
+
+    let dev = Device::new_vulkan(0)?;
+    let vk = dev.as_vulkan_device()?;
+    if vk.host_shared_memory() || !vk.name().starts_with("NVIDIA") {
+        return Ok(());
+    }
+    shaders::set_native_override(None);
+    let (n, k) = (512, 1024);
+    let cpu = &Device::Cpu;
+    // Retire and recreate weights. A reused handle must never select
+    // commands recorded against a previous allocation.
+    for offset in 0..3 {
+        let w = Tensor::from_vec(values(n * k + offset)[offset..].to_vec(), (n, k), cpu)?;
+        let weights = QTensor::quantize_onto(&w, GgmlDType::Q8_0, &dev)?;
+        let deq = weights.dequantize(&dev)?.to_device(cpu)?.t()?;
+        let op = QMatMul::from_qtensor(weights)?;
+        let mut held = vec![];
+        for i in 0..8 {
+            let x = Tensor::from_vec(values(k + i)[i..].to_vec(), (1, k), cpu)?;
+            held.push((op.forward(&x.to_device(&dev)?)?, x.matmul(&deq)?));
+            if i == 3 {
+                dev.synchronize()?;
+            }
+        }
+        for (got, want) in held {
+            let err = (got.to_device(cpu)? - want)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(err < 0.001, "max error {err}");
+        }
     }
     Ok(())
 }

@@ -131,7 +131,7 @@ fn dispatch(
     }
     let key = format!("fused_{op:?}_{:?}", x.dtype());
     let k = kernel(dev, &key, 3, 20, || source(op, x.dtype()))?;
-    let y = dev.alloc_buffer(n, x.dtype())?;
+    let y = dev.alloc_kernel_output(n, x.dtype())?;
     let pc = Push::new()
         .u(n)
         .u(x.layout().start_offset())

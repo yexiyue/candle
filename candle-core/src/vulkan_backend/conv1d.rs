@@ -173,7 +173,12 @@ pub(super) fn dispatch(
     // Batch-one audio decoders repeatedly read F32 filters across PCIe.
     // Let the existing host convolution handle those maps. Keep grouped
     // kernels on GPU to avoid splitting them into per-channel host calls.
-    if batch == 1 && group_count == 1 && x.dtype == DType::F32 && shaders::prefer_host_conv(dev) {
+    if batch == 1
+        && group_count == 1
+        && x.dtype == DType::F32
+        && shaders::prefer_host_conv(dev)
+        && !dev.ctx().fast_local
+    {
         return Ok(None);
     }
     let (a, b, taps) = wl.shape().dims3()?;
@@ -247,6 +252,60 @@ pub(super) fn dispatch(
         .into_iter()
         .flat_map(|v| (v as u32).to_le_bytes())
         .collect();
+    if dev.ctx().fast_local
+        && x.dtype == DType::F32
+        && group_count == 1
+        && batch == 1
+        && cin.is_multiple_of(8)
+        && cout.is_multiple_of(32)
+        && pad == 0
+        && ((!transpose && step == 1) || (transpose && dilation == 1 && step <= 16))
+        && out_width.div_ceil(step).div_ceil(32) <= dev.limits().max_workgroup_count[0] as usize
+        && cout / 32 <= dev.limits().max_workgroup_count[1] as usize
+    {
+        let kernel = shaders::kernel(
+            dev,
+            if transpose {
+                "audio_up_f32"
+            } else {
+                "audio_f32"
+            },
+            3,
+            push.len() as u32,
+            || {
+                include_str!("audio.comp")
+                    .replace("TRANSPOSE", if transpose { "true" } else { "false" })
+            },
+        )?;
+        let y = dev.alloc_kernel_output(n, DType::F32)?;
+        let mut binds = vec![
+            super::qgpu::storage_bind(x),
+            super::qgpu::storage_bind(w),
+            super::qgpu::storage_bind(&y),
+        ];
+        if let Some(local) = super::qgpu::mirror_of(w, true) {
+            binds[1].buffer = local.buffer;
+        }
+        let op = shaders::Op::Dispatch {
+            kernel: &kernel,
+            binds,
+            push: push.into(),
+            groups: [
+                out_width.div_ceil(step).div_ceil(32) as u32,
+                (cout / 32) as u32,
+                step as u32,
+            ],
+        };
+        shaders::run_ops_with_flops(
+            dev,
+            &[op],
+            (2 * n as u64)
+                .saturating_mul(cin as u64)
+                .saturating_mul(taps as u64)
+                / step as u64,
+        )?;
+        return Ok(Some(y));
+    }
     // Contiguous NCT codec layers. Edge layouts and other configurations
     // retain the general strided convolution.
     if !transpose
@@ -276,7 +335,7 @@ pub(super) fn dispatch(
         };
         if let Some((name, src, tile)) = fast {
             let kernel = shaders::kernel(dev, name, 3, push.len() as u32, || src.to_owned())?;
-            let y = dev.alloc_buffer(n, x.dtype)?;
+            let y = dev.alloc_kernel_output(n, x.dtype)?;
             let groups = n
                 .div_ceil(tile)
                 .min(dev.limits().max_workgroup_count[0] as usize);
@@ -308,7 +367,7 @@ pub(super) fn dispatch(
             source(x.dtype, transpose)
         }
     })?;
-    let y = dev.alloc_buffer(n, x.dtype)?;
+    let y = dev.alloc_kernel_output(n, x.dtype)?;
     let lanes = 4 / x.dtype.size_in_bytes();
     let tile = if dense { 64 * 16 } else { 128 * lanes };
     let groups = n

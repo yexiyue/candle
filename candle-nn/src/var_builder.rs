@@ -498,6 +498,36 @@ impl SimpleBackend for candle::pickle::PthTensors {
     }
 }
 
+// Convert mapped F32 projections before crossing PCIe. Loading the full
+// float tensor first also retains a large staging allocation until the fence.
+fn load_mapped(
+    weights: &candle::safetensors::MmapedSafetensors,
+    name: &str,
+    dtype: DType,
+    dev: &Device,
+) -> Result<Tensor> {
+    #[cfg(all(feature = "vulkan", target_endian = "little"))]
+    if dtype == DType::F16
+        && dev
+            .as_vulkan_device()
+            .is_ok_and(|v| v.native_kernels_enabled() && !v.host_shared_memory())
+    {
+        use half::vec::HalfFloatVecExt;
+        let view = weights.get(name)?;
+        let bytes = view.data();
+        if view.dtype() == safetensors::Dtype::F32 && bytes.len() >= 65536 {
+            // SAFETY: f32 accepts all bit patterns. align_to splits off
+            // unaligned edges, in which case we retain the ordinary loader.
+            let (prefix, data, suffix) = unsafe { bytes.align_to::<f32>() };
+            if prefix.is_empty() && suffix.is_empty() {
+                let half = Vec::<half::f16>::from_f32_slice(data);
+                return Tensor::from_vec(half, view.shape(), dev);
+            }
+        }
+    }
+    weights.load(name, dev)?.to_dtype(dtype)
+}
+
 impl SimpleBackend for candle::safetensors::MmapedSafetensors {
     fn get(
         &self,
@@ -507,7 +537,7 @@ impl SimpleBackend for candle::safetensors::MmapedSafetensors {
         dtype: DType,
         dev: &Device,
     ) -> Result<Tensor> {
-        let tensor = self.load(name, dev)?.to_dtype(dtype)?;
+        let tensor = load_mapped(self, name, dtype, dev)?;
         if tensor.shape() != &s {
             Err(candle::Error::UnexpectedShape {
                 msg: format!("shape mismatch for {name}"),
@@ -520,7 +550,7 @@ impl SimpleBackend for candle::safetensors::MmapedSafetensors {
     }
 
     fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
-        self.load(name, dev)?.to_dtype(dtype)
+        load_mapped(self, name, dtype, dev)
     }
 
     fn contains_tensor(&self, name: &str) -> bool {

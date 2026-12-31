@@ -72,6 +72,9 @@ impl Drop for VulkanInstance {
 pub(crate) struct VulkanContext {
     cooperative: bool,
     bf16_shuffle: bool,
+    q8_shuffle: bool,
+    replay_q8: bool,
+    fast_local: bool,
     shared: Arc<VulkanInstance>,
     physical: vk::PhysicalDevice,
     device: ash::Device,
@@ -803,6 +806,15 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
     use rand::SeedableRng;
     Ok(VulkanContext {
         cooperative,
+        fast_local: cooperative
+            && std::env::var_os("CANDLE_VULKAN_RESIDENT").is_none_or(|v| v != "0"),
+        // A separate transfer for every small output can cost more than re-recording.
+        replay_q8: std::env::var_os("CANDLE_VULKAN_REPLAY").is_some_and(|v| v == "1"),
+        q8_shuffle: cooperative
+            && subgroup_props
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+            && std::env::var_os("CANDLE_VULKAN_Q8_SHUFFLE").is_none_or(|v| v != "0"),
         bf16_shuffle: cooperative
             && subgroup_props
                 .supported_operations
@@ -1027,7 +1039,10 @@ impl VulkanDevice {
     /// Fully overwritten by a compute dispatch. Never use this for mapped host
     /// writes: the previous user may still be in the current command buffer.
     pub(crate) fn alloc_kernel_output(&self, numel: usize, dtype: DType) -> Result<VulkanStorage> {
-        self.allocate(numel, dtype, true, false)
+        let local = self.ctx().fast_local
+            && matches!(dtype, DType::F16 | DType::F32)
+            && (1024..=8 << 20).contains(&numel);
+        self.allocate(numel, dtype, true, local)
     }
 
     fn prefer_resident(&self, count: usize) -> bool {
@@ -1046,7 +1061,12 @@ impl VulkanDevice {
     }
 
     fn alloc_projection(&self, count: usize) -> Result<VulkanStorage> {
-        self.allocate(count, DType::F16, true, self.prefer_resident(count))
+        self.allocate(
+            count,
+            DType::F16,
+            true,
+            (self.ctx().fast_local && count <= 8 << 20) || self.prefer_resident(count),
+        )
     }
 
     fn allocate(
@@ -1591,6 +1611,23 @@ impl VulkanStorage {
     // Vulkan owns mapped allocations. Never give a Rust Vec ownership of those pointers.
     // Take an owned snapshot for CPU-only kernels, after completing all prior submissions.
     pub(crate) fn host_snapshot(&self) -> Result<CpuStorage> {
+        // Mapped VRAM may be uncached on the host. Stage only sizeable
+        // aligned readbacks, and wait once on the destination of the copy.
+        if self.prefer_local && self.capacity_bytes >= 4096 && self.capacity_bytes.is_multiple_of(4)
+        {
+            let staging = self.device.allocate(self.numel, self.dtype, true, false)?;
+            shaders::run_ops(
+                &self.device,
+                &[shaders::Op::Copy {
+                    src: self.buffer,
+                    src_off: 0,
+                    dst: staging.buffer,
+                    dst_off: 0,
+                    size: self.capacity_bytes as u64,
+                }],
+            )?;
+            return staging.host_snapshot();
+        }
         self.ensure_host_visible_res()?;
         // SAFETY: buffers are mapped, aligned for every scalar type, and their private
         // metadata is set by alloc_buffer. No mutable slice survives this call.

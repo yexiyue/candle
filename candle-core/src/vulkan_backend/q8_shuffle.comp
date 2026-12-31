@@ -1,0 +1,57 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer WQ { uvec4 wq[]; };
+layout(set = 0, binding = 2) readonly buffer WD { float wd[]; };
+layout(set = 0, binding = 3) buffer Y { float y[]; };
+layout(push_constant, std430) uniform PC {
+    uint m; uint n; uint k; uint nb;
+    uint x_off; uint ldx; uint y_off; uint ldy; uint c0;
+} pc;
+
+vec4 q4(uint w) {
+    return vec4(float(int(w << 24u) >> 24u), float(int(w << 16u) >> 24u),
+                float(int(w << 8u) >> 24u), float(int(w) >> 24u));
+}
+float dot16(uvec4 q, uint xv) {
+    return dot(q4(q.x), x[xv]) + dot(q4(q.y), x[xv + 1u])
+         + dot(q4(q.z), x[xv + 2u]) + dot(q4(q.w), x[xv + 3u]);
+}
+void main() {
+    uint t = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    uint lane = t & 31u;
+    uint col = pc.c0 + gl_WorkGroupID.x * 8u + (t >> 5u);
+    uint mi = gl_WorkGroupID.y;
+    float acc = 0.0;
+    if (col < pc.n) {
+        uint xrow = (pc.x_off + mi * pc.ldx) >> 2u;
+        uint brow = col * pc.nb;
+        uint b = lane;
+        while (b + 32u < pc.nb) {
+            uvec4 a0 = wq[(brow + b) * 2u];
+            uvec4 a1 = wq[(brow + b) * 2u + 1u];
+            uvec4 c0 = wq[(brow + b + 32u) * 2u];
+            uvec4 c1 = wq[(brow + b + 32u) * 2u + 1u];
+            float d0 = wd[brow + b];
+            float d1 = wd[brow + b + 32u];
+            uint xa = xrow + b * 8u;
+            uint xc = xrow + (b + 32u) * 8u;
+            acc += d0 * (dot16(a0, xa) + dot16(a1, xa + 4u))
+                 + d1 * (dot16(c0, xc) + dot16(c1, xc + 4u));
+            b += 64u;
+        }
+        while (b < pc.nb) {
+            uvec4 a0 = wq[(brow + b) * 2u];
+            uvec4 a1 = wq[(brow + b) * 2u + 1u];
+            uint xa = xrow + b * 8u;
+            acc += wd[brow + b] * (dot16(a0, xa) + dot16(a1, xa + 4u));
+            b += 32u;
+        }
+    }
+    // Preserve the original five-stage reduction without shared barriers.
+    for (uint st=16u; st>0u; st>>=1u)
+        acc += subgroupShuffleXor(acc,st);
+    if (lane == 0u && col < pc.n)
+        y[pc.y_off + mi * pc.ldy + col] = acc;
+}

@@ -80,6 +80,7 @@ pub(crate) struct GpuState {
     // Placement hint only. Quantized speech models interleave CPU attention
     // fallbacks with GPU projections; uncached mapped VRAM is costly there.
     pub(super) quant_weights: AtomicUsize,
+    pub(super) raw_epoch: AtomicUsize,
     scratch: Mutex<Option<RawBuf>>,
     retired: Mutex<Vec<RawBuf>>,
 }
@@ -106,6 +107,8 @@ impl GpuState {
     }
 
     fn free_raw(&self, device: &ash::Device, r: RawBuf) {
+        // Invalidate recorded Q8 dispatches before a raw handle can be reused.
+        self.raw_epoch.fetch_add(1, Ordering::AcqRel);
         unsafe {
             device.destroy_buffer(r.buffer, None);
             device.free_memory(r.memory, None);
@@ -2219,7 +2222,15 @@ impl GpuQuant {
                 .min((max_groups[0] as usize).min(65535) * tile)
         };
         // Pre-resolve kernels needed for any band of this matmul.
-        let kern_gemv = if gemv {
+        let shuffle = if gemv && self.fmt == QuantFmt::Q8_0 && x_aligned && ctx.q8_shuffle {
+            shaders::q8_kernel(&dev).ok()
+        } else {
+            None
+        };
+        let replay = shuffle.is_some() && ctx.replay_q8;
+        let kern_gemv = if shuffle.is_some() {
+            shuffle
+        } else if gemv {
             Some(match (self.fmt, x_aligned) {
                 (QuantFmt::Q8_0, true) => {
                     shaders::kernel(&dev, "q8_gemv_v", 4, 36, || GLSL_Q8_GEMV_V.to_string())?
@@ -2268,7 +2279,26 @@ impl GpuQuant {
         };
         // If VRAM scratch allocation fails under high weight pressure, fall back to binding
         // host-visible X directly on GPU rather than downloading weights to CPU (P3b-F02).
-        let work = MatmulBand::new(&dev, band * row_bytes, band * n * 4);
+        let work = if !replay
+            && gemv
+            && self.fmt == QuantFmt::Q8_0
+            && xs.prefer_local
+            && x_off.is_multiple_of(4)
+            && xs.capacity_bytes as u64 <= dev.limits().max_storage_buffer_range
+        {
+            // The previous kernel already wrote a vector-aligned local input.
+            // No transfer to a second device-local scratch buffer is needed.
+            MatmulBand {
+                scratch: None,
+                output_offset: None,
+            }
+        } else if replay {
+            // Stable input and output bindings across tokens. The surrounding
+            // transfers stay in the primary buffer and carry the current data.
+            MatmulBand::new(&dev, band * row_bytes, (band * n * 4).max(128 << 10))
+        } else {
+            MatmulBand::new(&dev, band * row_bytes, band * n * 4)
+        };
         let mut r0 = 0;
         while r0 < m {
             let rows = band.min(m - r0);

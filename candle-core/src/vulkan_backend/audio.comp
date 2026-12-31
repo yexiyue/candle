@@ -1,0 +1,46 @@
+#version 450
+// Per-stride phase of a transposed convolution is a regular correlation
+// on the input grid. One workgroup accumulates 32 channels x 32 times.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) readonly buffer X { float x[]; };
+layout(set=0,binding=1) readonly buffer W { float w[]; };
+layout(set=0,binding=2) buffer Y { float y[]; };
+layout(push_constant,std430) uniform PC {
+    uint n; uint width; uint out_width; uint cin; uint cout; uint taps;
+    uint step; uint pad; uint dilation; uint groups; uint wg;
+    uint x0; uint xb; uint xc; uint xt;
+    uint w0; uint wo; uint wi; uint wt;
+} pc;
+shared float a[256];
+shared float b[256];
+void main(){
+    uint i=gl_LocalInvocationID.x, j=gl_LocalInvocationID.y;
+    uint time=gl_WorkGroupID.x*32u, channel=gl_WorkGroupID.y*32u;
+    uint phase=gl_WorkGroupID.z;
+    vec4 acc[4];
+    for(uint r=0u;r<4u;r++) acc[r]=vec4(0.);
+    for(uint tap=phase;tap<pc.taps;tap+=pc.step) {
+        for(uint h=0u;h<pc.cin;h+=8u) {
+            for(uint r=0u;r<4u;r++){
+                uint t=time+i+8u*r;
+                uint pos=TRANSPOSE ? t-tap/pc.step : t+tap*pc.dilation;
+                a[j*32u+i+8u*r]=pos<pc.width ? x[pc.x0+(h+j)*pc.xc+pos*pc.xt] : 0.;
+                uint c=channel+j+8u*r;
+                b[i*32u+j+8u*r]=w[pc.w0+c*pc.wo+(h+i)*pc.wi+tap*pc.wt];
+            }
+            barrier();
+            for(uint k=0u;k<8u;k++){
+                vec4 v=vec4(a[k*32u+i],a[k*32u+i+8u],a[k*32u+i+16u],a[k*32u+i+24u]);
+                for(uint r=0u;r<4u;r++) acc[r]+=v*b[k*32u+j+8u*r];
+            }
+            barrier();
+        }
+    }
+    for(uint r=0u;r<4u;r++){
+        uint c=channel+j+8u*r;
+        for(uint z=0u;z<4u;z++){
+            uint t=(time+i+8u*z)*pc.step+phase;
+            if(t<pc.out_width)y[c*pc.out_width+t]=acc[r][z];
+        }
+    }
+}

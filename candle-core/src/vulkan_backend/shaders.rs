@@ -516,6 +516,7 @@ fn workgroup_barriers(module: &mut naga::Module) {
 
 /// A compiled compute pipeline, cached per device.
 pub(crate) struct Kernel {
+    q8: bool,
     module: vk::ShaderModule,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -601,6 +602,7 @@ impl Kernel {
                 }
             };
         Ok(Kernel {
+            q8: false,
             module,
             set_layout,
             layout,
@@ -621,6 +623,10 @@ pub(super) fn bf16_kernel(dev: &VulkanDevice) -> Result<Arc<Kernel>> {
     product_kernel(dev, "shuffle_bf16", include_bytes!("bf16_gemv.spv"))
 }
 
+pub(super) fn q8_kernel(dev: &VulkanDevice) -> Result<Arc<Kernel>> {
+    product_kernel(dev, "shuffle_q8", include_bytes!("q8_shuffle.spv"))
+}
+
 fn product_kernel(dev: &VulkanDevice, key: &str, bytes: &[u8]) -> Result<Arc<Kernel>> {
     let mut cache = dev
         .ctx()
@@ -637,7 +643,14 @@ fn product_kernel(dev: &VulkanDevice, key: &str, bytes: &[u8]) -> Result<Arc<Ker
         .iter()
         .map(|b| u32::from_le_bytes(*b))
         .collect::<Vec<_>>();
-    let kernel = Arc::new(Kernel::new(dev, &words, 3, 16)?);
+    let q8 = key == "shuffle_q8";
+    let mut kernel = if q8 {
+        Kernel::new(dev, &words, 4, 36)?
+    } else {
+        Kernel::new(dev, &words, 3, 16)?
+    };
+    kernel.q8 = q8;
+    let kernel = Arc::new(kernel);
     cache.insert(key.to_owned(), kernel.clone());
     Ok(kernel)
 }
@@ -689,9 +702,15 @@ pub(crate) fn kernel(
 /// on host readback (`VulkanStorage::ensure_host_visible`), `synchronize()`,
 /// `run_ops_sync`, or when the batch reaches `MAX_SETS` dispatches.
 pub(crate) struct ExecState {
+    replay: replay::Cache,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     desc_pool: vk::DescriptorPool,
+    // Kernel::new constructs identical compute/storage layouts for each
+    // binding count. Never update a set twice within a pending submission.
+    sets: [Vec<vk::DescriptorSet>; MAX_BINDINGS as usize + 1],
+    cursors: [usize; MAX_BINDINGS as usize + 1],
+    allocated: u32,
     fence: vk::Fence,
     recording: bool,
     recorded_dispatches: u32,
@@ -731,12 +750,12 @@ impl ExecState {
         let bindings_per_set = max_bindings.clamp(8, MAX_BINDINGS);
         let sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: bindings_per_set * MAX_SETS,
+            descriptor_count: bindings_per_set * MAX_SETS * 2,
         }];
         let desc_pool = match unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(MAX_SETS)
+                    .max_sets(MAX_SETS * 2)
                     .pool_sizes(&sizes),
                 None,
             )
@@ -761,23 +780,30 @@ impl ExecState {
             pool,
             cmd,
             desc_pool,
+            sets: Default::default(),
+            cursors: Default::default(),
+            allocated: 0,
             fence,
             recording: false,
             recorded_dispatches: 0,
             recorded_flops: 0,
             active_epoch: 0,
+            replay: Default::default(),
             pending_buffers: Default::default(),
         })
     }
 
     pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) {
         unsafe {
+            self.replay.destroy(device);
             device.destroy_fence(self.fence, None);
             device.destroy_descriptor_pool(self.desc_pool, None);
             device.destroy_command_pool(self.pool, None);
         }
     }
 }
+
+mod replay;
 
 fn emit_gpu_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
     let all_writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
@@ -808,10 +834,20 @@ fn begin_batch_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<()> {
     let ctx = dev.ctx();
     ctx.check_batch_error()?;
     unsafe {
-        d.reset_descriptor_pool(exec.desc_pool, vk::DescriptorPoolResetFlags::empty())
-            .map_err(|e| vk_err(dev, "reset_descriptor_pool", e))?;
         d.reset_command_buffer(exec.cmd, vk::CommandBufferResetFlags::empty())
             .map_err(|e| vk_err(dev, "reset_command_buffer", e))?;
+        // The preceding fence has signalled and the primary was reset.
+        // Reserve one complete batch even if its layout mix changes.
+        if exec.allocated > MAX_SETS {
+            d.reset_descriptor_pool(exec.desc_pool, vk::DescriptorPoolResetFlags::empty())
+                .map_err(|e| vk_err(dev, "reset_descriptor_pool", e))?;
+            for sets in &mut exec.sets {
+                sets.clear();
+            }
+            exec.allocated = 0;
+        }
+        exec.cursors.fill(0);
+        exec.replay.refresh(dev, exec.pool);
         d.begin_command_buffer(
             exec.cmd,
             &vk::CommandBufferBeginInfo::default()
@@ -1101,6 +1137,7 @@ fn record_ops(dev: &VulkanDevice, ops: &[Op<'_>], force_flush: bool, est_flops: 
             emit_gpu_barrier(d, exec.cmd);
         }
         let cmd = exec.cmd;
+        let command_pool = exec.pool;
         unsafe {
             for op in ops {
                 match op {
@@ -1133,46 +1170,84 @@ fn record_ops(dev: &VulkanDevice, ops: &[Op<'_>], force_flush: bool, est_flops: 
                         groups,
                     } => {
                         exec.pending_buffers.extend(binds.iter().map(|b| b.buffer));
-                        let set_layouts = [kernel.set_layout];
-                        let set = d
-                            .allocate_descriptor_sets(
-                                &vk::DescriptorSetAllocateInfo::default()
-                                    .descriptor_pool(exec.desc_pool)
-                                    .set_layouts(&set_layouts),
-                            )
-                            .map_err(|e| vk_err(dev, "allocate_descriptor_sets", e))?[0];
                         exec.recorded_dispatches += 1;
-                        let writes: Vec<_> = binds
-                            .iter()
-                            .enumerate()
-                            .map(|(i, info)| {
-                                vk::WriteDescriptorSet::default()
+                        let allocate_set = |pool| -> Result<vk::DescriptorSet> {
+                            let set_layouts = [kernel.set_layout];
+                            let set = d
+                                .allocate_descriptor_sets(
+                                    &vk::DescriptorSetAllocateInfo::default()
+                                        .descriptor_pool(pool)
+                                        .set_layouts(&set_layouts),
+                                )
+                                .map_err(|e| vk_err(dev, "allocate_descriptor_sets", e))?[0];
+
+                            Ok(set)
+                        };
+                        let dispatch = |cmd, set| -> Result<()> {
+                            // Consecutive binding updates are valid because all
+                            // bindings have identical type, stages and flags.
+                            if !binds.is_empty() {
+                                let write = vk::WriteDescriptorSet::default()
                                     .dst_set(set)
-                                    .dst_binding(i as u32)
+                                    .dst_binding(0)
                                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                    .buffer_info(std::slice::from_ref(info))
-                            })
-                            .collect();
-                        d.update_descriptor_sets(&writes, &[]);
-                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
-                        d.cmd_bind_descriptor_sets(
-                            cmd,
-                            vk::PipelineBindPoint::COMPUTE,
-                            kernel.layout,
-                            0,
-                            &[set],
-                            &[],
-                        );
-                        if !push.is_empty() {
-                            d.cmd_push_constants(
+                                    .buffer_info(binds);
+                                d.update_descriptor_sets(&[write], &[]);
+                            }
+                            d.cmd_bind_pipeline(
                                 cmd,
-                                kernel.layout,
-                                vk::ShaderStageFlags::COMPUTE,
-                                0,
-                                push,
+                                vk::PipelineBindPoint::COMPUTE,
+                                kernel.pipeline,
                             );
+                            d.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                kernel.layout,
+                                0,
+                                &[set],
+                                &[],
+                            );
+                            if !push.is_empty() {
+                                d.cmd_push_constants(
+                                    cmd,
+                                    kernel.layout,
+                                    vk::ShaderStageFlags::COMPUTE,
+                                    0,
+                                    push,
+                                );
+                            }
+                            d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                            Ok(())
+                        };
+                        // Only Q8 dispatches with both activations in the same
+                        // raw scratch allocation have stable buffer bindings.
+                        if kernel.q8
+                            && ctx.replay_q8
+                            && binds[0].buffer == binds[3].buffer
+                            && exec.replay.execute(
+                                dev,
+                                command_pool,
+                                cmd,
+                                binds,
+                                push,
+                                *groups,
+                                |cmd, pool| dispatch(cmd, allocate_set(pool)?),
+                            )?
+                        {
+                            continue;
                         }
-                        d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                        let count = binds.len();
+                        let cursor = exec.cursors[count];
+                        let set = if let Some(set) = exec.sets[count].get(cursor) {
+                            *set
+                        } else {
+                            let set = allocate_set(exec.desc_pool)?;
+                            exec.sets[count].push(set);
+                            exec.allocated += 1;
+                            set
+                        };
+                        exec.cursors[count] += 1;
+                        dispatch(cmd, set)?;
                     }
                 }
             }
@@ -1444,7 +1519,7 @@ fn run_map(
     attempt(key, || {
         let dev = &src.device;
         let k = kernel(dev, key, 2, 20 + 48, || map_source(expr))?;
-        let out = dev.alloc_buffer(n, DType::F32)?;
+        let out = dev.alloc_kernel_output(n, DType::F32)?;
         let push = Push::new()
             .u(n)
             .u(dims.len())
@@ -1572,7 +1647,7 @@ pub(crate) fn binary(
     attempt(&key, || {
         let dev = &lhs.device;
         let k = kernel(dev, &key, 3, 16 + 72, || binary_source(expr))?;
-        let out = dev.alloc_buffer(n, DType::F32)?;
+        let out = dev.alloc_kernel_output(n, DType::F32)?;
         let push = Push::new()
             .u(n)
             .u(dims.len())
