@@ -363,3 +363,22 @@ fn packed_qk_matches_promoted_rotation() -> Result<()> {
     assert!(table.apply_qk_f32(&gq, &gk, 3).is_err());
     Ok(())
 }
+
+#[test]
+fn large_cpu_snake_preserves_batch_channels_and_strided_views() -> Result<()> {
+    let cpu = &Device::Cpu;
+    let x = (Tensor::arange(0f32, 36000., cpu)? * 0.0001)?
+        .reshape((2, 6000, 3))?
+        .transpose(1, 2)?;
+    let a = Tensor::new(&[0.5f32, 1., 2.], cpu)?;
+    let b = Tensor::new(&[1.0f32, 0.3, 0.1], cpu)?;
+    let op = Snake::from_logs(&a, &b)?;
+    let expected = Tensor::cat(
+        &[
+            op.forward(&x.narrow(0, 0, 1)?)?,
+            op.forward(&x.narrow(0, 1, 1)?)?,
+        ],
+        0,
+    )?;
+    close(&op.forward(&x)?, &expected, 1e-6)
+}

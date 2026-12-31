@@ -71,6 +71,7 @@ impl Drop for VulkanInstance {
 /// One Vulkan logical device with its queue, kernel cache and allocator state.
 pub(crate) struct VulkanContext {
     cooperative: bool,
+    bf16_shuffle: bool,
     shared: Arc<VulkanInstance>,
     physical: vk::PhysicalDevice,
     device: ash::Device,
@@ -802,6 +803,11 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
     use rand::SeedableRng;
     Ok(VulkanContext {
         cooperative,
+        bf16_shuffle: cooperative
+            && subgroup_props
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+            && std::env::var_os("CANDLE_VULKAN_BF16_SHUFFLE").is_none_or(|v| v != "0"),
         shared,
         physical,
         device,
@@ -1024,7 +1030,7 @@ impl VulkanDevice {
         self.allocate(numel, dtype, true, false)
     }
 
-    fn alloc_projection(&self, count: usize) -> Result<VulkanStorage> {
+    fn prefer_resident(&self, count: usize) -> bool {
         static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         let preference =
             OVERRIDE.get_or_init(
@@ -1034,10 +1040,13 @@ impl VulkanDevice {
                     _ => None,
                 },
             );
-        let resident = count <= 8 << 20
+        count <= 8 << 20
             && preference
-                .unwrap_or_else(|| self.ctx().gpu.quant_weights.load(Ordering::Relaxed) == 0);
-        self.allocate(count, DType::F16, true, resident)
+                .unwrap_or_else(|| self.ctx().gpu.quant_weights.load(Ordering::Relaxed) == 0)
+    }
+
+    fn alloc_projection(&self, count: usize) -> Result<VulkanStorage> {
+        self.allocate(count, DType::F16, true, self.prefer_resident(count))
     }
 
     fn allocate(
@@ -2135,7 +2144,14 @@ impl BackendDevice for VulkanDevice {
         if dtype.size_in_bytes() == 0 || dtype == DType::F8E8M0 {
             return Err(Error::UnsupportedDTypeForOp(dtype, "zeros").bt());
         }
-        let storage = self.alloc_buffer(shape.elem_count(), dtype)?;
+        // Small, zero-initialized BHSD buffers (e.g. preallocated KV caches)
+        // are repeatedly updated by copy2d and read by strided attention.
+        // Initialization is a mapped host write, so never reuse pending scratch.
+        let resident = dtype == DType::BF16
+            && self.ctx().cooperative
+            && matches!(shape.dims(), [1, _, _, 64 | 128])
+            && self.prefer_resident(shape.elem_count());
+        let storage = self.allocate(shape.elem_count(), dtype, false, resident)?;
         if storage.capacity_bytes > 0 {
             unsafe { std::ptr::write_bytes(storage.mapped, 0, storage.capacity_bytes) };
         }

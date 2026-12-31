@@ -3454,11 +3454,24 @@ pub(crate) fn dense_matmul(
         && rhs.capacity_bytes as u64 <= dev.limits().max_storage_buffer_range
         && (big_m * n * 2) as u64 <= dev.limits().max_storage_buffer_range
     {
-        let pipeline =
-            shaders::kernel(dev, &format!("packed_gemv_{:?}", lhs.dtype), 3, 16, || {
+        let shuffle = lhs.dtype == DType::BF16 && ctx.bf16_shuffle && k >= 512;
+        let pipeline = if shuffle {
+            shaders::bf16_kernel(dev).ok()
+        } else {
+            None
+        };
+        let pipeline = match pipeline {
+            Some(p) => p,
+            None => shaders::kernel(dev, &format!("packed_gemv_{:?}", lhs.dtype), 3, 16, || {
                 shaders::packed_source(include_str!("packed_gemv.comp").to_owned(), lhs.dtype)
-            })?;
-        let out = dev.alloc_kernel_output(big_m * n, lhs.dtype)?;
+            })?,
+        };
+        let out = dev.allocate(
+            big_m * n,
+            lhs.dtype,
+            true,
+            shuffle && dev.prefer_resident(big_m * n),
+        )?;
         let args = push(&[n / 2, k / 4, lhs_l.start_offset() / 4, w_off / 4]);
         packed_product(
             dev,

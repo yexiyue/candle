@@ -90,6 +90,30 @@ impl Module for Snake {
         if let Some(y) = candle::metal_backend::fused::snake(x, &self.params)? {
             return Ok(y);
         }
+        // F32 vocoders paired with Vulkan can run on the CPU. Fuse the
+        // elementwise chain into one pass over an owned output buffer.
+        #[cfg(feature = "vulkan")]
+        if x.device().is_cpu()
+            && self.params.device().is_cpu()
+            && x.dtype() == DType::F32
+            && !x.track_op()
+            && x.elem_count() >= 32 * 1024
+        {
+            use rayon::prelude::*;
+            let params = self.params.to_vec2::<f32>()?;
+            let mut data = x.flatten_all()?.to_vec1::<f32>()?;
+            data.par_chunks_mut(x.dim(2)?)
+                .enumerate()
+                .for_each(|(i, row)| {
+                    let freq = params[0][i % c];
+                    let inv = params[1][i % c];
+                    for v in row {
+                        let wave = (*v * freq).sin();
+                        *v += wave * wave * inv;
+                    }
+                });
+            return Tensor::from_vec(data, x.shape(), x.device());
+        }
         let freq = self.params.get(0)?.reshape((1, c, 1))?;
         let inv = self.params.get(1)?.reshape((1, c, 1))?;
         let f = x.to_dtype(DType::F32)?;

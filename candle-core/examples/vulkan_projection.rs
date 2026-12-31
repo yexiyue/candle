@@ -3,6 +3,8 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     let dev = Device::new_vulkan(0)?;
+    let bf16 = std::env::args().nth(1).as_deref() == Some("bf16");
+    let dtype = if bf16 { DType::BF16 } else { DType::F16 };
     let make = |r, k, seed: u32| {
         let mut state = seed;
         let data = (0..(r + 1) * k)
@@ -12,21 +14,34 @@ fn main() -> Result<()> {
             })
             .collect::<Vec<_>>();
         Tensor::from_vec(data, (r + 1, k), &Device::Cpu)?
-            .to_dtype(DType::F16)?
+            .to_dtype(dtype)?
             .narrow(0, 1, r)
     };
     println!("m,n,k,median_us,max_abs,relative_l2");
-    for (m, n, k) in [
-        (1, 1024, 1024),
-        (16, 1024, 1024),
-        (22, 1024, 1024),
-        (22, 4096, 1024),
-        (33, 1024, 1024),
-        (65, 1024, 1024),
-        (128, 3072, 1024),
-        (256, 1024, 3072),
-        (498, 1024, 1024),
-    ] {
+    let shapes: &[(usize, usize, usize)] = if bf16 {
+        &[
+            (1, 1024, 1024),
+            (1, 3072, 1024),
+            (1, 2048, 1024),
+            (1, 1024, 3072),
+            (2, 1024, 1024),
+            (1, 1024, 512),
+            (1, 512, 1024),
+        ]
+    } else {
+        &[
+            (1, 1024, 1024),
+            (16, 1024, 1024),
+            (22, 1024, 1024),
+            (22, 4096, 1024),
+            (33, 1024, 1024),
+            (65, 1024, 1024),
+            (128, 3072, 1024),
+            (256, 1024, 3072),
+            (498, 1024, 1024),
+        ]
+    };
+    for &(m, n, k) in shapes {
         let a = make(m, k, 17)?;
         let b = make(n, k, 43)?;
         let x = a.to_device(&dev)?;
@@ -62,7 +77,7 @@ fn main() -> Result<()> {
             }
         }
         let relative = (err / norm).sqrt();
-        assert!(relative < 0.003);
+        assert!(relative < if bf16 { 0.009 } else { 0.003 });
         println!("{m},{n},{k},{:.2},{max:.6},{relative:.6}", times[4]);
     }
     Ok(())

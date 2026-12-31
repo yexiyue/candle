@@ -1,0 +1,33 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// One 32-lane subgroup. Keep the original eight-lane reduction tree.
+layout(local_size_x=32) in;
+layout(set=0,binding=0) readonly buffer X { uvec2 x[]; };
+layout(set=0,binding=1) readonly buffer W { uvec2 w[]; };
+layout(set=0,binding=2) buffer Y { uint y[]; };
+layout(push_constant,std430) uniform PC { uint n; uint k; uint x0; uint w0; } pc;
+vec4 unpack4(uvec2 v) {
+    return uintBitsToFloat(uvec4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u));
+}
+// Round to nearest even and preserve NaNs.
+uint bf16(float v) {
+    uint b = floatBitsToUint(v);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return (b >> 16) | 0x40u;
+    return (b + 0x7fffu + ((b >> 16) & 1u)) >> 16;
+}
+void main(){
+    uint lane=gl_SubgroupInvocationID;
+    uint col=gl_WorkGroupID.x*4u + lane/8u;
+    uint row=gl_WorkGroupID.y;
+    uint base=pc.w0+2u*col*pc.k;
+    vec2 sum=vec2(0.);
+    for(uint j=lane%8u;j<pc.k;j+=8u){
+        vec4 v=unpack4(x[pc.x0+row*pc.k+j]);
+        sum+=vec2(dot(v,unpack4(w[base+j])),dot(v,unpack4(w[base+pc.k+j])));
+    }
+    sum += subgroupShuffleXor(sum, 1u);
+    sum += subgroupShuffleXor(sum, 2u);
+    sum += subgroupShuffleXor(sum, 4u);
+    if (lane % 8u == 0u)
+        y[row*pc.n+col] = bf16(sum.x) | (bf16(sum.y) << 16);
+}

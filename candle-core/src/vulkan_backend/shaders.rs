@@ -614,21 +614,31 @@ impl Kernel {
 // Naga does not parse the cooperative matrix extension. Embed the module
 // generated from coop.comp so normal builds do not require a Vulkan SDK.
 pub(super) fn cooperative_kernel(dev: &VulkanDevice) -> Result<Arc<Kernel>> {
+    product_kernel(dev, "coop_f16", include_bytes!("coop.spv"))
+}
+
+pub(super) fn bf16_kernel(dev: &VulkanDevice) -> Result<Arc<Kernel>> {
+    product_kernel(dev, "shuffle_bf16", include_bytes!("bf16_gemv.spv"))
+}
+
+fn product_kernel(dev: &VulkanDevice, key: &str, bytes: &[u8]) -> Result<Arc<Kernel>> {
     let mut cache = dev
         .ctx()
         .kernels
         .lock()
         .map_err(|_| Error::Msg("vulkan: kernel cache poisoned".into()))?;
-    const KEY: &str = "coop_f16";
-    if let Some(k) = cache.get(KEY) {
+
+    if let Some(k) = cache.get(key) {
         return Ok(k.clone());
     }
-    let words = include_bytes!("coop.spv")
-        .chunks_exact(4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let words = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
         .collect::<Vec<_>>();
     let kernel = Arc::new(Kernel::new(dev, &words, 3, 16)?);
-    cache.insert(KEY.to_owned(), kernel.clone());
+    cache.insert(key.to_owned(), kernel.clone());
     Ok(kernel)
 }
 
