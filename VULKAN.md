@@ -17,6 +17,21 @@
 
 使用 TaleChime 4a442d7 对应代码和本地路径覆盖，两版各三轮 release 对照。长句 RTF 中位数为 VoxCPM2 1.568 → 1.170、OmniVoice 1.231 → 1.243、Qwen 1.508 → 1.445。前两者录音逐样本一致。Qwen 同时将音频解码器放在 CPU，韵律有变化，不能把全部收益归因于 Candle。均未达到实时。未验证其他显卡或显存压力下的性能。
 
+### 第三轮协作矩阵与显存常驻
+
+2026-12-31，RTX 5070，驱动 621.47。实现见 [coop.rs](candle-core/src/vulkan_backend/coop.rs)、[coop.comp](candle-core/src/vulkan_backend/coop.comp) 和 [qgpu.rs](candle-core/src/vulkan_backend/qgpu.rs)。仅在 NVIDIA 独显上检查 Vulkan 1.2、VK_KHR_cooperative_matrix、计算阶段、子组大小 32、16 位存储、FP16 和 Vulkan 内存模型。驱动还必须报告非饱和的子组 16 × 16 × 16 FP16 输入、FP32 累加与结果组合。没有可用配置时保留原路径。
+
+普通张量在主机内存的自动模式下，对符合布局、工作组、对齐、临时区和原有分块计算上限的 FP16 投影，每个子组计算 16 行 32 列。末块复制有效输入行补齐，按实际行数写回。M < 16 或 M ≤ 32 且 N ≤ 1024 沿用旧内核。适合的稠密投影用单独的可映射显存池，失败时回退。显存常驻仅适用于这些输出。CPU 上传不会拿到同一池中的缓冲。
+
+设备启用协作矩阵后，native_kernels_enabled() 允许上层使用融合 SDPA 和成对旋转位置编码，shaders::native_enabled() 单独控制通用内核。设备上有存活量化权重时默认对投影使用普通输出，并允许通用算子继续在 GPU 上计算。此启发式对同一设备上的其他模型也生效。显式原生算子开关和固定模式仍优先。首次候选统一常驻使 VoxCPM2 长句从约 13.7 秒变为约 25.2 秒，故未采用。
+
+- CANDLE_VULKAN_COOP=0 禁用本轮协作矩阵和关联的自动分派。CANDLE_VULKAN_RESIDENT=0 只关闭投影输出显存优先，1 在混合量化路径也尝试使用显存。CANDLE_VULKAN_COOP_TRACE=1 记录进程首个命中的形状和分配池。每次切换配置请重启测试进程。
+- 复跑基准用 `cargo run --release -p candle-core --no-default-features --features vulkan --example vulkan_projection`。每形状预热一次，连续 16 次后同步，取九组均摊时间中位数，计时外抽样对照 FP32 点积。
+- 普通构建直接嵌入 SPIR-V。修改着色器后在 candle-core/src/vulkan_backend 目录运行 `glslang -V --target-env vulkan1.2 -g0 coop.comp -o coop.spv`。本次使用 glslang 16.7.0，重新编译后 SHA-256 一致。源码和二进制应一起更新。
+
+三轮对照中，六组命中的矩阵形状提速 2.17 至 4.07 倍。9dc5da61 配合 TaleChime 4a442d7 的正式构建长句 RTF 中位数为 Qwen3-TTS 1.184、VoxCPM2 0.951、OmniVoice 0.874。Qwen 使用 BF16，不直接走该 FP16 内核。VoxCPM2 与基线音频时长不同，录音不能视作逐样本等价。未覆盖其他显卡、显存压力和多模型并发。
+
+
 ## 通用推理算子和最新三模型对照
 
 最新的[Qwen3-TTS 同步优化与三模型复测](tools/metal-tts/QWEN-SYNC.md)给出通用掩码缩放、半精度多输入求和、主机等待跟踪和 OmniVoice 声码重放结果。
