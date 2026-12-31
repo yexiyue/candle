@@ -154,3 +154,41 @@ fn invalid_copies_fail_before_recording() -> Result<()> {
     shaders::set_native_thresholds(None, None);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires asynchronous NVIDIA Vulkan device"]
+fn gpu_produced_projection_weights_do_not_force_a_host_wait() -> Result<()> {
+    use candle_core::{DType, Tensor};
+    let _guard = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::new_vulkan(0)?;
+    let vk = dev.as_vulkan_device()?;
+    if vk.host_shared_memory() || !vk.name().starts_with("NVIDIA") {
+        return Ok(());
+    }
+    shaders::set_native_override(Some(true));
+    shaders::set_native_thresholds(Some(1), None);
+    for dtype in [DType::BF16, DType::F16] {
+        let half = |rows| {
+            Tensor::full(0.25f32, (rows, 512), &Device::Cpu)?
+                .to_dtype(dtype)?
+                .to_device(&dev)
+        };
+        let x = half(1)?;
+        let w = half(256)?;
+        dev.synchronize()?;
+        let before = shaders::submit_count();
+        let weight = (&w + &w)?.t()?;
+        let first = x.matmul(&weight)?;
+        let second = x.matmul(&weight)?;
+        assert_eq!(shaders::submit_count(), before);
+        for y in [first, second] {
+            assert_eq!(
+                y.to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .to_vec2::<f32>()?,
+                vec![vec![64.; 256]]
+            );
+        }
+    }
+    Ok(())
+}

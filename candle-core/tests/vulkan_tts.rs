@@ -565,20 +565,27 @@ fn packed_speech_products_reuse_offset_weights() -> Result<()> {
     shaders::set_native_override(None);
     // Exercise vector, split-K, tiled and partial tiles. Nonzero offsets
     // must still address the original allocation after mirroring.
-    for (m, k, n) in [(1, 512, 256), (4, 512, 256), (22, 512, 256), (65, 512, 260)] {
+    for (dtype, m, k, n) in [
+        (DType::F16, 1, 512, 256),
+        (DType::F16, 4, 512, 256),
+        (DType::F16, 22, 512, 256),
+        (DType::F16, 65, 512, 260),
+        (DType::BF16, 1, 512, 256),
+        (DType::BF16, 4, 512, 256),
+    ] {
         let make = |rows| {
             Tensor::from_vec(values((rows + 1) * k), (rows + 1, k), &dev)?
-                .to_dtype(DType::F16)?
+                .to_dtype(dtype)?
                 .narrow(0, 1, rows)
         };
         let x = make(m)?;
         let w = make(n)?.t()?;
         let host = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
-        let expected = host(&x)?.matmul(&host(&w)?)?.to_dtype(DType::F16)?;
+        let expected = host(&x)?.matmul(&host(&w)?)?.to_dtype(dtype)?;
         let expected = expected.to_dtype(DType::F32)?.to_vec2::<f32>()?;
         for _ in 0..2 {
             let actual = x.matmul(&w)?;
-            assert_eq!(actual.dtype(), DType::F16);
+            assert_eq!(actual.dtype(), dtype);
             assert_eq!(host(&actual)?.to_vec2::<f32>()?, expected, "rows={m}");
         }
     }
@@ -601,5 +608,41 @@ fn batch_one_audio_conv_matches_forced_shader() -> Result<()> {
     let reference = run();
     shaders::set_native_override(None);
     assert_eq!(run()?, reference?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA Vulkan device"]
+fn large_projection_outputs_survive_scratch_reuse() -> Result<()> {
+    use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+    use candle_core::Module;
+
+    let dev = Device::new_vulkan(0)?;
+    let vk = dev.as_vulkan_device()?;
+    if vk.host_shared_memory() || !vk.name().starts_with("NVIDIA") {
+        return Ok(());
+    }
+    shaders::set_native_override(None);
+    let (k, n) = (1024, 512);
+    let cpu = &Device::Cpu;
+    let w = Tensor::from_vec(values(n * k), (n, k), cpu)?;
+    let dense = w.to_device(&dev)?.t()?;
+    let weights = QTensor::quantize_onto(&w, GgmlDType::Q8_0, &dev)?;
+    let deq = weights.dequantize(&dev)?.to_device(cpu)?.t()?;
+    let quant = QMatMul::from_qtensor(weights)?;
+    let mut held = vec![];
+    for m in [65, 129, 64] {
+        let x = Tensor::from_vec(values((m + 1) * k), (m + 1, k), cpu)?.narrow(0, 1, m)?;
+        let gpu = x.to_device(&dev)?;
+        held.push((quant.forward(&gpu)?, x.matmul(&deq)?));
+        held.push((gpu.matmul(&dense)?, x.matmul(&w.t()?)?));
+    }
+    for (actual, expected) in held {
+        let err = (actual.to_device(cpu)? - expected)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(err < 0.001, "max error {err}");
+    }
     Ok(())
 }

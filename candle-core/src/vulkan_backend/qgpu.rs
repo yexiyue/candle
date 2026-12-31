@@ -499,6 +499,75 @@ fn scratch(dev: &VulkanDevice, bytes: usize) -> Result<Scratch<'_>> {
     Ok(Scratch { guard })
 }
 
+// A tiled GEMM writes scattered words. On PCIe, buffer them immediately
+// after the packed X band and transfer the result in one contiguous copy.
+// y_off is in floats, including for the vec4 stores which divide it by four.
+struct MatmulBand<'a> {
+    scratch: Option<Scratch<'a>>,
+    output_offset: Option<usize>,
+}
+
+impl<'a> MatmulBand<'a> {
+    fn new(dev: &'a VulkanDevice, input_bytes: usize, output_bytes: usize) -> Self {
+        let ctx = dev.ctx();
+        let offset = input_bytes.next_multiple_of(16);
+        let size = offset.saturating_add(output_bytes);
+        if nvidia_host_memory(ctx)
+            && shaders::exec_mode() == shaders::ExecMode::Auto
+            && output_bytes >= 128 << 10
+            && size <= scratch_cap()
+            && size as u64 <= dev.limits().max_storage_buffer_range
+            && fits_u32(size)
+        {
+            if let Ok(slot) = scratch(dev, size) {
+                return Self {
+                    scratch: Some(slot),
+                    output_offset: Some(offset),
+                };
+            }
+        }
+        Self {
+            scratch: if unified(ctx) {
+                None
+            } else {
+                scratch(dev, input_bytes).ok()
+            },
+            output_offset: None,
+        }
+    }
+
+    fn output(&self, out: &VulkanStorage, start: usize, len: usize) -> (Bind, usize) {
+        match (&self.scratch, self.output_offset) {
+            (Some(slot), Some(offset)) => (
+                Bind {
+                    buffer: slot.buffer(),
+                    offset: 0,
+                    range: (offset + len * 4) as u64,
+                },
+                offset / 4,
+            ),
+            _ => (storage_bind(out), start),
+        }
+    }
+
+    fn finish(&self, out: &VulkanStorage, start: usize, len: usize) -> Result<()> {
+        if let (Some(slot), Some(offset)) = (&self.scratch, self.output_offset) {
+            // run_ops inserts the compute-to-transfer barrier before the copy.
+            shaders::run_ops(
+                &out.device,
+                &[Op::Copy {
+                    src: slot.buffer(),
+                    src_off: offset as u64,
+                    dst: out.buffer,
+                    dst_off: (start * 4) as u64,
+                    size: (len * 4) as u64,
+                }],
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn push(vals: &[usize]) -> Vec<u8> {
     let mut v = Vec::with_capacity(vals.len() * 4);
     for &x in vals {
@@ -617,7 +686,7 @@ pub(crate) fn f16_bf16_to_f32_gpu(
     off: usize,
     n: usize,
 ) -> Result<VulkanStorage> {
-    let dst = dev.alloc_buffer(n, DType::F32)?;
+    let dst = dev.alloc_kernel_output(n, DType::F32)?;
     if n == 0 {
         return Ok(dst);
     }
@@ -639,7 +708,7 @@ pub(crate) fn f32_to_f16_bf16_gpu(
     dst_dtype: DType,
 ) -> Result<VulkanStorage> {
     let n = src.numel;
-    let dst = dev.alloc_buffer(n, dst_dtype)?;
+    let dst = dev.alloc_kernel_output(n, dst_dtype)?;
     if n == 0 {
         return Ok(dst);
     }
@@ -2093,7 +2162,7 @@ impl GpuQuant {
         }
         let mut converted = None;
         let (xs, x_off) = Self::prep_f32_input(&dev, x, layout, &mut converted)?;
-        let out = dev.alloc_buffer(m * n, DType::F32)?;
+        let out = dev.alloc_kernel_output(m * n, DType::F32)?;
         if m == 0 || n == 0 {
             return Ok(out);
         }
@@ -2184,11 +2253,7 @@ impl GpuQuant {
         };
         // If VRAM scratch allocation fails under high weight pressure, fall back to binding
         // host-visible X directly on GPU rather than downloading weights to CPU (P3b-F02).
-        let scratch_guard = if unified(ctx) {
-            None
-        } else {
-            scratch(&dev, band * row_bytes).ok()
-        };
+        let work = MatmulBand::new(&dev, band * row_bytes, band * n * 4);
         let mut r0 = 0;
         while r0 < m {
             let rows = band.min(m - r0);
@@ -2201,7 +2266,7 @@ impl GpuQuant {
             } else {
                 (kern_64.as_ref().unwrap().as_ref(), 64usize, 64usize)
             };
-            let (x_bind, xo, prefix) = match &scratch_guard {
+            let (x_bind, xo, prefix) = match &work.scratch {
                 None => (storage_bind(xs), x_off + r0 * k, Vec::new()),
                 Some(s) => {
                     let sb = s.buffer();
@@ -2227,6 +2292,7 @@ impl GpuQuant {
                 }
             };
             let mut dispatches = Vec::new();
+            let (y_bind, y_off) = work.output(&out, r0 * n, rows * n);
             let mut c0 = 0;
             while c0 < n {
                 let cols = cols_per.min(n - c0);
@@ -2239,10 +2305,10 @@ impl GpuQuant {
                         1,
                     ]
                 };
-                let p = push(&[rows, (c0 + cols), k, nb, xo, k, r0 * n, n, c0]);
+                let p = push(&[rows, (c0 + cols), k, nb, xo, k, y_off, n, c0]);
                 dispatches.push(Op::Dispatch {
                     kernel: kern_ref,
-                    binds: vec![x_bind, self.qs_bind(), self.aux_bind(), storage_bind(&out)],
+                    binds: vec![x_bind, self.qs_bind(), self.aux_bind(), y_bind],
                     push: p.into(),
                     groups,
                 });
@@ -2253,9 +2319,10 @@ impl GpuQuant {
                 .saturating_mul(k as u64)
                 .saturating_mul(2);
             submit(&dev, prefix, dispatches, band_flops)?;
+            work.finish(&out, r0 * n, rows * n)?;
             r0 += rows;
         }
-        drop(scratch_guard);
+        drop(work);
         Ok(out)
     }
 
@@ -3009,8 +3076,7 @@ pub(crate) fn mirror_of(rhs: &VulkanStorage, force: bool) -> Option<Arc<GpuBuf>>
     if !force && uses < mirror_after() {
         return None;
     }
-    let bytes = rhs.as_bytes().ok()?;
-    let size = bytes.len().max(4).div_ceil(4) * 4;
+    let size = rhs.capacity_bytes.max(4).next_multiple_of(4);
     let buf = match GpuBuf::new(&rhs.device, size, Use::Weights) {
         Ok(b) => b,
         Err(_) => {
@@ -3018,8 +3084,27 @@ pub(crate) fn mirror_of(rhs: &VulkanStorage, force: bool) -> Option<Arc<GpuBuf>>
             return None;
         }
     };
-    if write(&rhs.device, &buf, 0, bytes).is_err() {
-        return None;
+    // An aligned tensor is already a valid transfer source. Record its mirror
+    // in the same stream as the projection, including when a preceding shader
+    // produced the weight. The batch barrier orders the copy and first read.
+    // flush_for tracks both buffers for host writes and destruction.
+    if nvidia_host_memory(rhs.device.ctx())
+        && shaders::exec_mode() == shaders::ExecMode::Auto
+        && size == rhs.capacity_bytes
+    {
+        shaders::run_ops(
+            &rhs.device,
+            &[Op::Copy {
+                src: rhs.buffer,
+                src_off: 0,
+                dst: buf.buffer,
+                dst_off: 0,
+                size: size as u64,
+            }],
+        )
+        .ok()?;
+    } else {
+        write(&rhs.device, &buf, 0, rhs.as_bytes().ok()?).ok()?;
     }
     let buf = Arc::new(buf);
     *slot = Some(buf.clone());
@@ -3124,9 +3209,23 @@ pub(super) fn nvidia_host_memory(ctx: &VulkanContext) -> bool {
     ctx.vendor_id == 0x10de && is_discrete(ctx) && !unified(ctx)
 }
 
-/// Keep F16 activations packed across projections. On discrete devices, bind the
+/// Keep half-precision activations packed across projections. On discrete devices, bind the
 /// cached local weight when available. The original buffer remains a valid input
 /// if the memory budget precludes a mirror. Both have the same layout and offsets.
+fn packed_bindings(dev: &VulkanDevice, buffers: [&VulkanStorage; 3]) -> Result<Vec<Bind>> {
+    let mut binds = shaders::storage_bindings(dev, &buffers)?;
+    let weight = buffers[1];
+    if nvidia_host_memory(dev.ctx()) && weight.capacity_bytes >= 32 << 10 {
+        // The weight retains the mirror until mutation or drop.
+        if let Some(local) = mirror_of(weight, true) {
+            if local.size as u64 >= binds[1].range {
+                binds[1].buffer = local.buffer;
+            }
+        }
+    }
+    Ok(binds)
+}
+
 fn packed_product(
     dev: &VulkanDevice,
     kernel: &shaders::Kernel,
@@ -3135,17 +3234,7 @@ fn packed_product(
     groups: [u32; 3],
     flops: u64,
 ) -> Result<()> {
-    let weight = buffers[1];
-    if !nvidia_host_memory(dev.ctx()) || weight.capacity_bytes < 32 << 10 {
-        return shaders::run_with_flops(dev, kernel, &buffers, push, groups, flops);
-    }
-    let Some(local) = mirror_of(weight, true) else {
-        return shaders::run_with_flops(dev, kernel, &buffers, push, groups, flops);
-    };
-    let mut binds = shaders::storage_bindings(dev, &buffers)?;
-    if local.size as u64 >= binds[1].range {
-        binds[1].buffer = local.buffer;
-    }
+    let binds = packed_bindings(dev, buffers)?;
     let op = Op::Dispatch {
         kernel,
         binds,
@@ -3175,8 +3264,8 @@ pub(crate) fn dense_matmul(
     let mixed_f32_p16 = lhs.dtype == DType::F32 && matches!(rhs.dtype, DType::BF16 | DType::F16);
     let packed_discrete = !fixed
         && nvidia_host_memory(dev.ctx())
-        && lhs.dtype == DType::F16
-        && rhs.dtype == DType::F16;
+        && rhs.dtype == lhs.dtype
+        && (lhs.dtype == DType::F16 || (lhs.dtype == DType::BF16 && (1..=4).contains(&(b * m))));
     let short_half = matches!(lhs.dtype, DType::F16 | DType::BF16)
         && rhs.dtype == lhs.dtype
         && (packed_discrete || unified(dev.ctx()))
@@ -3247,7 +3336,7 @@ pub(crate) fn dense_matmul(
         let kernel = shaders::kernel(dev, "upsample_f16", 3, 16, || {
             include_str!("upsample.comp").to_owned()
         })?;
-        let y = dev.alloc_buffer(4 * n, DType::F16)?;
+        let y = dev.alloc_kernel_output(4 * n, DType::F16)?;
         let args = push(&[n / 4, k / 4, lhs_l.start_offset() / 4, w_off / 4]);
         packed_product(
             dev,
@@ -3286,7 +3375,7 @@ pub(crate) fn dense_matmul(
             shaders::kernel(dev, &format!("packed_gemv_{:?}", lhs.dtype), 3, 16, || {
                 shaders::packed_source(include_str!("packed_gemv.comp").to_owned(), lhs.dtype)
             })?;
-        let out = dev.alloc_buffer(big_m * n, lhs.dtype)?;
+        let out = dev.alloc_kernel_output(big_m * n, lhs.dtype)?;
         let args = push(&[n / 2, k / 4, lhs_l.start_offset() / 4, w_off / 4]);
         packed_product(
             dev,
@@ -3375,32 +3464,55 @@ pub(crate) fn dense_matmul(
             1
         };
         let count = big_m * n;
-        let out = dev.alloc_buffer(count, DType::F16)?;
-        let partial = if parts > 1 {
-            Some(dev.alloc_buffer(count * parts, DType::F32)?)
-        } else {
-            None
-        };
+        let out = dev.alloc_kernel_output(count, DType::F16)?;
         let args = push(&[big_m, n, k, lhs_l.start_offset(), w_off]);
-        packed_product(
-            dev,
-            &pipeline,
-            [lhs, rhs, partial.as_ref().unwrap_or(&out)],
-            &args,
-            [(n / 64) as u32, parts as u32, big_m.div_ceil(32) as u32],
-            (2 * big_m * n * k) as u64,
-        )?;
-        if let Some(partial) = partial {
+        let groups = [(n / 64) as u32, parts as u32, big_m.div_ceil(32) as u32];
+        let flops = (2 * big_m * n * k) as u64;
+        if parts == 1 {
+            packed_product(dev, &pipeline, [lhs, rhs, &out], &args, groups, flops)?;
+        } else {
             let reduce = shaders::kernel(dev, "short_gemm_reduce", 2, 8, || {
                 include_str!("short_gemm_reduce.comp").to_owned()
             })?;
-            shaders::run(
-                dev,
-                &reduce,
-                &[&partial, &out],
-                &push(&[count / 2, parts]),
-                [(count / 2).div_ceil(128) as u32, 1, 1],
-            )?;
+            let mut binds = packed_bindings(dev, [lhs, rhs, &out])?;
+            let output = binds[2];
+            // The F32 partials never escape this pair of dispatches. Keep the
+            // scratch lock until both uses are recorded. On memory pressure
+            // the normal pooled output remains a valid fallback.
+            let bytes = count * parts * 4;
+            let local = if packed_discrete {
+                scratch(dev, bytes).ok()
+            } else {
+                None
+            };
+            let pooled;
+            binds[2] = if let Some(slot) = &local {
+                Bind {
+                    buffer: slot.buffer(),
+                    offset: 0,
+                    range: bytes as u64,
+                }
+            } else {
+                pooled = dev.alloc_kernel_output(count * parts, DType::F32)?;
+                storage_bind(&pooled)
+            };
+            let partial = binds[2];
+            let ops = [
+                Op::Dispatch {
+                    kernel: &pipeline,
+                    binds,
+                    push: args.into(),
+                    groups,
+                },
+                Op::Barrier,
+                Op::Dispatch {
+                    kernel: &reduce,
+                    binds: vec![partial, output],
+                    push: push(&[count / 2, parts]).into(),
+                    groups: [(count / 2).div_ceil(128) as u32, 1, 1],
+                },
+            ];
+            shaders::run_ops_with_flops(dev, &ops, flops)?;
         }
         return Ok(Some(out));
     }
@@ -3441,7 +3553,7 @@ pub(crate) fn dense_matmul(
     let res = (|| -> Result<VulkanStorage> {
         let mut converted = None;
         let (xs, x_off) = GpuQuant::prep_f32_input(dev, lhs, lhs_l, &mut converted)?;
-        let out32 = dev.alloc_buffer(big_m * n, DType::F32)?;
+        let out32 = dev.alloc_kernel_output(big_m * n, DType::F32)?;
         let gemv = !fixed && big_m <= GEMV_MAX_M;
         let max_groups = dev.limits().max_workgroup_count;
         let row_bytes = k * 4;
@@ -3456,12 +3568,8 @@ pub(crate) fn dense_matmul(
                 band = max_rows_for_flops.min(big_m);
             }
         }
-        let guard = if unified(ctx) {
-            None
-        } else {
-            scratch(dev, band * row_bytes).ok()
-        };
-        let x_vec_ok = guard.is_some() || x_off % 4 == 0;
+        let work = MatmulBand::new(dev, band * row_bytes, band * n * 4);
+        let x_vec_ok = work.scratch.is_some() || x_off % 4 == 0;
         let vec = dense_vec_variant(rhs.dtype).filter(|&(_, width, _)| {
             gemv && x_vec_ok
                 && sbk == 1
@@ -3526,7 +3634,7 @@ pub(crate) fn dense_matmul(
         let mut r0 = 0;
         while r0 < big_m {
             let rows = band.min(big_m - r0);
-            let (x_bind, xo, prefix) = match &guard {
+            let (x_bind, xo, prefix) = match &work.scratch {
                 None => (storage_bind(xs), x_off + r0 * k, Vec::new()),
                 Some(s) => {
                     let sb = s.buffer();
@@ -3551,6 +3659,7 @@ pub(crate) fn dense_matmul(
                 }
             };
             let mut dispatches = Vec::new();
+            let (y_bind, y_off) = work.output(&out32, r0 * n, rows * n);
             let mut c0 = 0;
             while c0 < n {
                 let cols = cols_per.min(n - c0);
@@ -3559,10 +3668,10 @@ pub(crate) fn dense_matmul(
                 } else {
                     [cols.div_ceil(tile) as u32, rows.div_ceil(tile) as u32, 1]
                 };
-                let p = push(&[rows, c0 + cols, k, xo, k, r0 * n, n, w_off, sbk, sbn, c0]);
+                let p = push(&[rows, c0 + cols, k, xo, k, y_off, n, w_off, sbk, sbn, c0]);
                 dispatches.push(Op::Dispatch {
                     kernel: kern.as_ref(),
-                    binds: vec![x_bind, w_bind, storage_bind(&out32)],
+                    binds: vec![x_bind, w_bind, y_bind],
                     push: p.into(),
                     groups,
                 });
@@ -3573,9 +3682,10 @@ pub(crate) fn dense_matmul(
                 .saturating_mul(k as u64)
                 .saturating_mul(2);
             submit(dev, prefix, dispatches, band_flops)?;
+            work.finish(&out32, r0 * n, rows * n)?;
             r0 += rows;
         }
-        drop(guard);
+        drop(work);
         match lhs.dtype {
             DType::F32 => Ok(out32),
             DType::F16 | DType::BF16 => f32_to_f16_bf16_gpu(dev, &out32, lhs.dtype),
