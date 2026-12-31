@@ -1,0 +1,67 @@
+#version 450
+// One 32 x 64 tile. Read four packed halves at once, accumulate in FP32,
+// and round once on store. Host guarantees full columns and K tiles.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set=0,binding=0) readonly buffer X { uvec2 x[]; };
+layout(set=0,binding=1) readonly buffer W { uvec2 w[]; };
+layout(set=0,binding=2) buffer Y { uvec2 y[]; };
+layout(push_constant, std430) uniform PC { uint m; uint n; uint k; uint x0; uint w0; } pc;
+shared float a[16*33];
+shared float b[16*65];
+
+vec4 unpack4(uvec2 q) {
+    return vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));
+}
+void store4(uint row, uint col, vec4 v) {
+    if (row < pc.m) {
+        uint index = row*pc.n + col;
+        if (gl_NumWorkGroups.y == 1u) {
+            y[index/4u] = uvec2(packHalf2x16(v.xy),packHalf2x16(v.zw));
+        } else {
+            // Keep partial sums in F32 until all K partitions are combined.
+            uint off = (gl_WorkGroupID.y*pc.m*pc.n+index)/2u;
+            y[off] = floatBitsToUint(v.xy);
+            y[off+1u] = floatBitsToUint(v.zw);
+        }
+    }
+}
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty*16u + tx;
+    uint row = tid/4u;
+    uint base = gl_WorkGroupID.z*32u;
+    uint col = gl_WorkGroupID.x*64u;
+    uint lane = (tid%4u)*4u;
+    vec4 r0=vec4(0.0), r1=vec4(0.0), r2=vec4(0.0), r3=vec4(0.0);
+    for (uint i=gl_WorkGroupID.y*16u; i<pc.k; i+=gl_NumWorkGroups.y*16u) {
+        vec4 v=vec4(0.0);
+        if (base+row<pc.m) {
+            v=unpack4(x[(pc.x0 + (base+row)*pc.k + i+lane)/4u]);
+        }
+        uint wi=(pc.w0 + (col+row)*pc.k + i+lane)/4u;
+        vec4 u=unpack4(w[wi]);
+        vec4 z=unpack4(w[wi+8u*pc.k]);
+        for (uint j=0u; j<4u; ++j) {
+            a[(lane+j)*33u+row]=v[j];
+            b[(lane+j)*65u+row]=u[j];
+            b[(lane+j)*65u+row+32u]=z[j];
+        }
+        barrier();
+        for (uint j=0u; j<16u; ++j) {
+            uint ai=j*33u+ty*4u;
+            uint bi=j*65u+tx*4u;
+            vec4 t=vec4(b[bi],b[bi+1u],b[bi+2u],b[bi+3u]);
+            r0+=a[ai]*t;
+            r1+=a[ai+1u]*t;
+            r2+=a[ai+2u]*t;
+            r3+=a[ai+3u]*t;
+        }
+        barrier();
+    }
+    col+=tx*4u;
+    store4(base+ty*4u, col, r0);
+    store4(base+ty*4u+1u, col, r1);
+    store4(base+ty*4u+2u, col, r2);
+    store4(base+ty*4u+3u, col, r3);
+}

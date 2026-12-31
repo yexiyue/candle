@@ -638,7 +638,7 @@ impl<'a> VarBuilder<'a> {
     ///
     /// # Safety
     ///
-    /// The unsafe is inherited from [`memmap2::MmapOptions`].
+    /// The unsafe is inherited from `memmap2::MmapOptions`.
     pub unsafe fn from_mmaped_safetensors<P: AsRef<std::path::Path>>(
         paths: &[P],
         dtype: DType,
@@ -672,7 +672,7 @@ impl<'a> VarBuilder<'a> {
         Ok(Self::from_backend(Box::new(pth), dtype, dev.clone()))
     }
     /// Initializes a `VarBuilder` that retrieves tensors stored in a pytorch pth file.
-    /// similar to [`from_pth`] but requires a `state_key`.
+    /// similar to [`Self::from_pth`] but requires a `state_key`.
     pub fn from_pth_with_state<P: AsRef<std::path::Path>>(
         p: P,
         dtype: DType,
@@ -741,7 +741,7 @@ impl ShardedSafeTensors {
     ///
     /// # Safety
     ///
-    /// The unsafe is inherited from [`memmap2::MmapOptions`].
+    /// The unsafe is inherited from `memmap2::MmapOptions`.
     pub unsafe fn var_builder<P: AsRef<std::path::Path>>(
         paths: &[P],
         dtype: DType,

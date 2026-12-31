@@ -1,0 +1,41 @@
+#version 450
+// Four lanes split K. Each team computes six rows and a pair of output
+// channels. No subgroup extensions or cross-workgroup scratch are required.
+layout(local_size_x=32) in;
+layout(set=0,binding=0) readonly buffer X { uvec2 x[]; };
+layout(set=0,binding=1) readonly buffer W { uvec2 w[]; };
+layout(set=0,binding=2) buffer Y { uint y[]; };
+EXTRA_BUFFER
+layout(push_constant,std430) uniform PC { uint m; uint n; uint k; uint x0; uint w0; uint u0; } pc;
+shared SUM partial[6*32];
+
+vec4 unpack4(uvec2 q) {
+    return vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));
+}
+vec2 rounded(vec2 v) { return unpackHalf2x16(packHalf2x16(v)); }
+void store_pair(uint row, uint col, uint base) {
+    if (row >= pc.m) return;
+    SUM v = partial[base] + partial[base+1u] + partial[base+2u] + partial[base+3u];
+    EPILOGUE
+    y[(row*pc.n+col)/2u]=packHalf2x16(result);
+}
+void main() {
+    uint lane=gl_GlobalInvocationID.x;
+    uint part=lane%4u;
+    uint team=lane/4u;
+    uint row=ROW;
+    uint col=COL;
+    DECLARE
+    for (uint j=part*4u; j<pc.k; j+=16u) {
+        uint wi=col*pc.k+j;
+        vec4 a=unpack4(w[(pc.w0+wi)/4u]);
+        vec4 b=unpack4(w[(pc.w0+wi+pc.k)/4u]);
+        EXTRA_WEIGHTS
+        ACCUMULATE
+    }
+    uint off=gl_LocalInvocationID.x;
+    SAVE
+    barrier();
+    if (part!=0u) return;
+    STORE
+}

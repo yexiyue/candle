@@ -1,0 +1,92 @@
+--- a/crates/voxcpm/src/transformer.rs
++++ b/crates/voxcpm/src/transformer.rs
+@@ -121,10 +121,27 @@
+             let v = l.v.forward(&h)?.reshape((b, t, 2, 128))?.transpose(1, 2)?;
+             let (q, k) = match &self.rope {
+                 Some(rope) => {
+-                    // One rotation for the stacked heads: same per-element arithmetic
+-                    // as rotating q and k separately, in fewer kernel launches.
+-                    let rotated = rotate(&Tensor::cat(&[&q, &k], 1)?, offset, rope)?;
+-                    (rotated.narrow(1, 0, 16)?, rotated.narrow(1, 16, 2)?)
++                    let rotated = if q.dtype() == DType::F16
++                        && q.device().is_vulkan()
++                        && std::env::var_os("VOX_NO_QK").is_none()
++                    {
++                        candle_core::vulkan_backend::shaders::try_rotary_qk(
++                            &q,
++                            &k,
++                            &rope.cos.narrow(0, offset, t)?,
++                            &rope.sin.narrow(0, offset, t)?,
++                        )?
++                    } else {
++                        None
++                    };
++                    if let Some(pair) = rotated {
++                        pair
++                    } else {
++                        // One rotation for the stacked heads: same per-element arithmetic
++                        // as rotating q and k separately, in fewer kernel launches.
++                        let rotated = rotate(&Tensor::cat(&[&q, &k], 1)?, offset, rope)?;
++                        (rotated.narrow(1, 0, 16)?, rotated.narrow(1, 16, 2)?)
++                    }
+                 }
+                 None => (q, k),
+             };
+@@ -145,9 +162,24 @@
+                 .reshape((b, t, 2048))?;
+             x = (x + l.o.forward(&attended)?)?;
+             let h = norm(&x, &l.ffn_norm, self.eps)?;
+-            x = (x + l
+-                .down
+-                .forward(&(l.gate.forward(&h)?.silu()? * l.up.forward(&h)?)?)?)?;
++            let fused = match (&l.gate.mat, &l.up.mat) {
++                (
++                    candle_core::quantized::QMatMul::Tensor(gate),
++                    candle_core::quantized::QMatMul::Tensor(up),
++                ) if h.device().is_vulkan()
++                    && l.gate.bias.is_none()
++                    && l.up.bias.is_none()
++                    && std::env::var_os("VOX_NO_FFN").is_none() =>
++                {
++                    candle_core::vulkan_backend::shaders::try_swiglu_projection(&h, gate, up)?
++                }
++                _ => None,
++            };
++            let hidden = match fused {
++                Some(y) => y,
++                None => (l.gate.forward(&h)?.silu()? * l.up.forward(&h)?)?,
++            };
++            x = (x + l.down.forward(&hidden)?)?;
+         }
+         if let Some(c) = cache {
+             c.position += t;
+--- a/crates/voxcpm/src/codec.rs
++++ b/crates/voxcpm/src/codec.rs
+@@ -51,6 +51,15 @@
+         };
+         let k = self.weight.dim(2)?;
+         let y = if self.groups == c && self.weight.dim(0)? == c && self.weight.dim(1)? == 1 {
++            if self.stride == 1
++                && full.dtype() == DType::F16
++                && full.device().is_vulkan()
++                && std::env::var_os("VOX_NO_DEPTHWISE").is_none()
++            {
++                // History has already been prepended and saved above.
++                let y = full.conv1d(&self.weight, 0, 1, self.dilation, c)?;
++                return y.broadcast_add(&self.bias.reshape((1, (), 1))?);
++            }
+             let length = (full.dim(2)? - (k - 1) * self.dilation - 1) / self.stride + 1;
+             if self.stride != 1 {
+                 candle_core::bail!("strided depthwise convolution is unsupported");
+@@ -118,6 +127,11 @@
+     }
+ }
+ fn snake(x: &Tensor, alpha: &Tensor) -> Result<Tensor> {
++    if x.device().is_vulkan() && std::env::var_os("VOX_NO_SNAKE").is_none() {
++        if let Some(out) = candle_core::vulkan_backend::shaders::try_snake(x, alpha)? {
++            return Ok(out);
++        }
++    }
+     let dtype = x.dtype();
+     let f = x.to_dtype(DType::F32)?;
+     let a = alpha.to_dtype(DType::F32)?;

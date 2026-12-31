@@ -30,6 +30,12 @@ pub fn softmax<D: candle::shape::Dim>(xs: &Tensor, dim: D) -> Result<Tensor> {
 
 pub fn log_softmax<D: candle::shape::Dim>(xs: &Tensor, d: D) -> Result<Tensor> {
     let d = d.to_index(xs.shape(), "log-softmax")?;
+    #[cfg(feature = "vulkan")]
+    if xs.device().is_vulkan() && d + 1 == xs.rank() {
+        if let Some(y) = candle::vulkan_backend::shaders::try_log_softmax(xs)? {
+            return Ok(y);
+        }
+    }
     let max = xs.max_keepdim(d)?;
     let diff = xs.broadcast_sub(&max)?;
     let sum_exp = diff.exp()?.sum_keepdim(d)?;
@@ -42,6 +48,20 @@ pub fn silu(xs: &Tensor) -> Result<Tensor> {
 }
 
 pub fn swiglu(xs: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(y) = candle::cuda_backend::fused::swiglu(xs)? {
+        return Ok(y);
+    }
+    #[cfg(feature = "vulkan")]
+    if let Some(y) = candle::vulkan_backend::shaders::fused::swiglu(xs)? {
+        return Ok(y);
+    }
+    #[cfg(feature = "metal")]
+    if xs.device().is_metal() {
+        if let Some(y) = candle::metal_backend::fused::swiglu(xs)? {
+            return Ok(y);
+        }
+    }
     let xs = xs.chunk(2, D::Minus1)?;
     &xs[0].silu()? * &xs[1]
 }
@@ -211,6 +231,21 @@ impl candle::CustomOp1 for Sigmoid {
         // d/dx sigmoid(x) = (1 - sigmoid(x)) * sigmoid(x)
         let d_dx_sigmoid = res.ones_like()?.sub(res)?.mul(res)?;
         Ok(Some(grad_res.mul(&d_dx_sigmoid)?))
+    }
+
+    // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        storage: &candle::VulkanStorage,
+        layout: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        use candle::backend::{BackendDevice, BackendStorage};
+        if let Some(out) = storage.sigmoid(layout)? {
+            return Ok((out, layout.shape().clone()));
+        }
+        let (out, shape) = storage.with_cpu_view(|cpu| self.cpu_fwd(cpu, layout))?;
+        Ok((storage.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 }
 
@@ -431,6 +466,32 @@ impl candle::CustomOp1 for SoftmaxLastDim {
         let newstorage =
             candle::MetalStorage::new(output, device.clone(), elem_count, storage.dtype());
         Ok((newstorage, layout.shape().clone()))
+    }
+
+    // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        storage: &candle::VulkanStorage,
+        layout: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        use candle::backend::{BackendDevice, BackendStorage};
+        let dtype = storage.dtype();
+        if matches!(dtype, DType::F16 | DType::BF16) {
+            let x = storage.to_dtype(layout, DType::F32)?;
+            let (y, shape) = self.vulkan_fwd(&x, &Layout::contiguous(layout.shape()))?;
+            return Ok((y.to_dtype(&Layout::contiguous(&shape), dtype)?, shape));
+        }
+        let contiguous = storage.contiguous(layout)?;
+        let (storage, layout) = match &contiguous {
+            Some((s, l)) => (s, l),
+            None => (storage, layout),
+        };
+        if let Some(out) = storage.softmax_last_dim(layout)? {
+            return Ok((out, layout.shape().clone()));
+        }
+        let (out, shape) = storage.with_cpu_view(|cpu| self.cpu_fwd(cpu, layout))?;
+        Ok((storage.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 }
 
@@ -655,6 +716,49 @@ impl candle::CustomOp2 for RmsNorm {
         .map_err(candle::Error::wrap)?;
         let newstorage = candle::MetalStorage::new(output, device.clone(), elem_count, s1.dtype());
         Ok((newstorage, l1.shape().clone()))
+    }
+
+    // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        use candle::backend::{BackendDevice, BackendStorage};
+        let dtype = s1.dtype();
+        if matches!(dtype, DType::F16 | DType::BF16) && s2.dtype() == dtype {
+            if let Some(out) = s1.rms_norm(l1, s2, l2, self.eps)? {
+                return Ok((out, l1.shape().clone()));
+            }
+            let x = s1.to_dtype(l1, DType::F32)?;
+            let a = s2.to_dtype(l2, DType::F32)?;
+            let (y, shape) = self.vulkan_fwd(
+                &x,
+                &Layout::contiguous(l1.shape()),
+                &a,
+                &Layout::contiguous(l2.shape()),
+            )?;
+            return Ok((y.to_dtype(&Layout::contiguous(&shape), dtype)?, shape));
+        }
+        let c1 = s1.contiguous(l1)?;
+        let (s1, l1) = match &c1 {
+            Some((s, l)) => (s, l),
+            None => (s1, l1),
+        };
+        let c2 = s2.contiguous(l2)?;
+        let (s2, l2) = match &c2 {
+            Some((s, l)) => (s, l),
+            None => (s2, l2),
+        };
+        if let Some(out) = s1.rms_norm(l1, s2, l2, self.eps)? {
+            return Ok((out, l1.shape().clone()));
+        }
+        let (out, shape) =
+            s1.with_cpu_view(|c1| s2.with_cpu_view(|c2| self.cpu_fwd(c1, l1, c2, l2)))?;
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 }
 
@@ -907,6 +1011,57 @@ impl candle::CustomOp3 for LayerNorm {
         let newstorage = candle::MetalStorage::new(output, device.clone(), elem_count, s1.dtype());
         Ok((newstorage, l1.shape().clone()))
     }
+
+    // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        use candle::backend::{BackendDevice, BackendStorage};
+        let dtype = s1.dtype();
+        if matches!(dtype, DType::F16 | DType::BF16) && s2.dtype() == dtype && s3.dtype() == dtype {
+            let x = s1.to_dtype(l1, DType::F32)?;
+            let a = s2.to_dtype(l2, DType::F32)?;
+            let b = s3.to_dtype(l3, DType::F32)?;
+            let (y, shape) = self.vulkan_fwd(
+                &x,
+                &Layout::contiguous(l1.shape()),
+                &a,
+                &Layout::contiguous(l2.shape()),
+                &b,
+                &Layout::contiguous(l3.shape()),
+            )?;
+            return Ok((y.to_dtype(&Layout::contiguous(&shape), dtype)?, shape));
+        }
+        let c1 = s1.contiguous(l1)?;
+        let (s1, l1) = match &c1 {
+            Some((s, l)) => (s, l),
+            None => (s1, l1),
+        };
+        let c2 = s2.contiguous(l2)?;
+        let (s2, l2) = match &c2 {
+            Some((s, l)) => (s, l),
+            None => (s2, l2),
+        };
+        let c3 = s3.contiguous(l3)?;
+        let (s3, l3) = match &c3 {
+            Some((s, l)) => (s, l),
+            None => (s3, l3),
+        };
+        if let Some(out) = s1.layer_norm(l1, s2, l2, s3, l3, self.eps)? {
+            return Ok((out, l1.shape().clone()));
+        }
+        let (out, shape) = s1.with_cpu_view(|c1| {
+            s2.with_cpu_view(|c2| s3.with_cpu_view(|c3| self.cpu_fwd(c1, l1, c2, l2, c3, l3)))
+        })?;
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
+    }
 }
 
 pub fn layer_norm_slow(x: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Result<Tensor> {
@@ -1014,7 +1169,7 @@ struct Sdpa {
 
 impl candle::CustomOp3 for Sdpa {
     fn name(&self) -> &'static str {
-        "metal-sdpa"
+        "sdpa"
     }
 
     fn cpu_fwd(
@@ -1027,6 +1182,31 @@ impl candle::CustomOp3 for Sdpa {
         _l3: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
         candle::bail!("SDPA has no cpu impl")
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        q: &candle::VulkanStorage,
+        ql: &Layout,
+        k: &candle::VulkanStorage,
+        kl: &Layout,
+        v: &candle::VulkanStorage,
+        vl: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        if self.softcapping != 1. {
+            candle::bail!("Vulkan SDPA does not support softcapping")
+        }
+        let storage = self.mask.as_ref().map(Tensor::storage_and_layout);
+        let mask = match &storage {
+            Some((m, l)) => match &**m {
+                candle::Storage::Vulkan(buf) => Some((buf, *l)),
+                _ => candle::bail!("Vulkan SDPA mask on wrong device"),
+            },
+            None => None,
+        };
+        let out = q.sdpa(ql, (k, kl), (v, vl), mask, self.do_causal, self.scale)?;
+        Ok((out, ql.shape().clone()))
     }
 
     #[cfg(feature = "metal")]
@@ -1295,6 +1475,16 @@ impl candle::CustomOp3 for Sdpa {
 ///
 /// Note: For Grouped Query Attention and Multi-Query Attention, the k and v inputs should not be pre-tiled to match q.
 ///
+/// ## On Vulkan:
+/// - F16, BF16 or F32, matching even widths up to 128, at most 256 keys.
+/// - Strided query and KV heads are supported. 16-bit rows must be pair-aligned.
+/// - Causal masking aligns the last query with the last key. Additive masks may
+///   use broadcast strides. Softcapping is unsupported.
+///
+/// ## On CUDA:
+/// - Contiguous F16, BF16 or F32 inference inputs with widths up to 128 and at most 256 keys.
+/// - Supports grouped heads, right-aligned causal and additive masks, without softcapping.
+///
 /// ## On Metal:
 /// - If `seq` == 1:
 ///     - Use a vectorized kernel
@@ -1314,6 +1504,13 @@ pub fn sdpa(
     scale: f32,
     softcapping: f32,
 ) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if q.device().is_cuda() {
+        if softcapping != 1. {
+            candle::bail!("CUDA SDPA does not support softcapping")
+        }
+        return candle::cuda_backend::fused::sdpa(q, k, v, mask, do_causal, scale);
+    }
     q.apply_op3_no_bwd(
         k,
         v,

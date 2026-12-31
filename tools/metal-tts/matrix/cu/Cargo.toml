@@ -1,0 +1,19 @@
+[package]
+name = "cu-vulkan-matrix"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cubecl = { version = "=0.12.0-pre.4", features = ["vulkan"] }
+cubek-matmul = "=0.4.0-pre.4"
+half = "2"
+pollster = "0.4"
+wgpu = { version = "30", features = ["vulkan-portability"] }
+
+[profile.release]
+opt-level = 1
+debug = false
+codegen-units = 16

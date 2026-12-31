@@ -1,0 +1,559 @@
+#![cfg(feature = "vulkan")]
+use candle_core::{vulkan_backend::shaders, DType, Device, Result, Tensor};
+
+// Use dyadic values so the reference and the shader see identical inputs for all three dtypes.
+fn values(n: usize) -> Vec<f32> {
+    (0..n).map(|i| ((i * 7 % 19) as f32 - 9.) / 16.).collect()
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn tts_convolutions_dispatch_and_match_reference() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    shaders::set_native_override(Some(true));
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        for transpose in [false, true] {
+            // Batch, groups, input/output channels per group, length, kernel, stride,
+            // padding, dilation, output padding. Includes depthwise and odd packed tails.
+            for (batch, g, ci, co, len, k, s, p, d, op) in [
+                (1, 1, 3, 5, 17, 3, 1, 1, 1, 0),
+                (2, 2, 3, 2, 13, 4, 2, 2, 2, 1),
+                (1, 5, 1, 1, 23, 5, 1, 4, 2, 0),
+                (1, 1, 32, 16, 129, 8, 4, 2, 1, 0),
+            ] {
+                let ni = g * ci;
+                let no = g * co;
+                let (a, b) = if transpose { (ni, co) } else { (no, ci) };
+                // Nonzero offsets and nontrivial strides for both operands.
+                let x =
+                    Tensor::from_vec(values(batch * (len + 1) * ni), (batch, len + 1, ni), &dev)?
+                        .to_dtype(dtype)?
+                        .narrow(1, 1, len)?
+                        .transpose(1, 2)?;
+                let w = Tensor::from_vec(values(a * (k + 1) * b), (a, k + 1, b), &dev)?
+                    .to_dtype(dtype)?
+                    .narrow(1, 1, k)?
+                    .transpose(1, 2)?;
+                let xv = x
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .to_vec3::<f32>()?;
+                let wv = w
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .to_vec3::<f32>()?;
+                let width = if transpose {
+                    (len - 1) * s + d * (k - 1) + op + 1 - 2 * p
+                } else {
+                    (len + 2 * p - d * (k - 1) - 1) / s + 1
+                };
+                let mut expected = vec![0f32; batch * no * width];
+                // Independent scatter formulation for transpose, vs the shader's gather.
+                for (n, input) in xv.iter().enumerate() {
+                    for oc in 0..no {
+                        for ic in 0..ci {
+                            let ch = oc / co * ci + ic;
+                            for t in 0..if transpose { len } else { width } {
+                                let filter = if transpose {
+                                    &wv[ch][oc % co]
+                                } else {
+                                    &wv[oc][ic]
+                                };
+                                for (tap, &weight) in filter.iter().enumerate() {
+                                    let Some(j) = (t * s + tap * d).checked_sub(p) else {
+                                        continue;
+                                    };
+                                    let (src, dst) = if transpose { (t, j) } else { (j, t) };
+                                    if src < len && dst < width {
+                                        expected[(n * no + oc) * width + dst] +=
+                                            input[ch][src] * weight;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let before = shaders::native_exec_count();
+                let y = if transpose {
+                    x.conv_transpose1d(&w, p, op, s, d, g)?
+                } else {
+                    x.conv1d(&w, p, s, d, g)?
+                };
+                dev.synchronize()?;
+                assert_eq!(shaders::native_exec_count() - before, 1);
+                assert_eq!(y.dims(), &[batch, no, width]);
+                assert_eq!(y.dtype(), dtype);
+                let actual = y
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let expected = Tensor::from_vec(expected, batch * no * width, &Device::Cpu)?
+                    .to_dtype(dtype)?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?;
+                assert_eq!(
+                    actual, expected,
+                    "dtype={dtype:?} transpose={transpose} groups={g}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn short_half_matmul_survives_cpu_fallback() -> Result<()> {
+    // Short projections can miss every device threshold. With Accelerate enabled
+    // the CPU refuses half GEMM, so the fallback must restore F16 after FP32.
+    let dev = Device::new_vulkan(0)?;
+    let x = Tensor::from_vec(values(2 * 3 * 8), (2, 3, 8), &dev)?.to_dtype(DType::F16)?;
+    let w = Tensor::from_vec(values(2 * 5 * 8), (2, 5, 8), &dev)?
+        .to_dtype(DType::F16)?
+        .transpose(1, 2)?;
+    let host = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+    let expected = host(&x)?.matmul(&host(&w)?)?;
+    dev.synchronize()?;
+    let y = x.matmul(&w)?;
+    assert_eq!(y.dtype(), DType::F16);
+    assert_eq!(host(&y)?.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn short_speech_projection_uses_nonzero_weight_tile() -> Result<()> {
+    // VoxCPM2 LocDiT. M=22 exercises short FP16 or the generic 64-row tile.
+    // A local GLSL declaration used to shadow the weight vector in this tile.
+    let dev = Device::new_vulkan(0)?;
+    let (k, n) = (1024, 2048);
+    for (m, dt) in [
+        (22, DType::F16),
+        (33, DType::F16),
+        (22, DType::BF16),
+        (22, DType::F32),
+    ] {
+        let x = Tensor::ones((m, k), DType::F32, &dev)?
+            .contiguous()?
+            .to_dtype(dt)?;
+        let w = Tensor::ones((n, k), DType::F32, &dev)?
+            .contiguous()?
+            .to_dtype(dt)?
+            .t()?;
+        dev.synchronize()?;
+        let before = shaders::native_exec_count();
+        let y = x.matmul(&w)?;
+        dev.synchronize()?;
+        assert!(
+            shaders::native_exec_count() > before,
+            "no GPU dispatch for {dt:?}"
+        );
+        if m == 22 && dt == DType::F16 && dev.as_vulkan_device()?.host_shared_memory() {
+            // The four K stripes share one workgroup.
+            assert_eq!(shaders::native_exec_count() - before, 1);
+        }
+        assert_eq!(y.dtype(), dt);
+        let values = y
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(values.len(), m * n);
+        assert!(
+            values.iter().all(|&v| v == k as f32),
+            "{dt:?} tile failed, first result {}",
+            values[0]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn short_half_projections_keep_partial_sums_on_device() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    if !dev.as_vulkan_device()?.host_shared_memory() {
+        return Ok(());
+    }
+    // Exercise uneven K partitions, nonzero offsets and dyadic values with cancellation.
+    for (m, k, n) in [
+        (1, 2048, 256),
+        (4, 1024, 256),
+        // Non-zero offsets with ragged rows, ragged columns and a partial
+        // final output vector group on the 32x32 packed tile.
+        (33, 512, 260),
+        (126, 1024, 8200),
+        (65, 512, 256),
+        (256, 512, 256),
+        (257, 512, 260),
+        (498, 1024, 1024),
+        (512, 512, 256),
+        (5, 1024, 256),
+        (22, 1040, 256),
+        (22, 1024, 1024),
+        (17, 512, 4096),
+        (17, 1024, 1024),
+    ] {
+        let make = |rows| {
+            Tensor::from_vec(values((rows + 1) * k), (rows + 1, k), &dev)?
+                .to_dtype(DType::F16)?
+                .narrow(0, 1, rows)
+        };
+        let x = make(m)?;
+        let w = make(n)?;
+        dev.synchronize()?;
+        let before = (shaders::submit_count(), shaders::native_exec_count());
+        let y = x.matmul(&w.t()?)?;
+        assert_eq!(shaders::submit_count(), before.0);
+        assert_eq!(
+            shaders::native_exec_count() - before.1,
+            if m == 17 && n < 4096 { 2 } else { 1 }
+        );
+        let out = y
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .to_vec2::<f32>()?;
+        let data = values((m.max(n) + 1) * k);
+        for (row, col) in [(0, 0), (1.min(m - 1), 3), (m / 2, n / 2), (m - 1, n - 1)] {
+            let dot: f32 = (0..k)
+                .map(|i| data[(row + 1) * k + i] * data[(col + 1) * k + i])
+                .sum();
+            assert_eq!(out[row][col], half::f16::from_f32(dot).to_f32());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn fused_gate_matches_two_independent_projections() -> Result<()> {
+    use half::f16;
+    let dev = Device::new_vulkan(0)?;
+    if !dev.as_vulkan_device()?.host_shared_memory() {
+        return Ok(());
+    }
+    let round = |x| f16::from_f32(x).to_f32();
+    let (n, k) = (256, 512);
+    for (b, t) in [(1, 5), (2, 11), (2, 12)] {
+        let make = |rows, seed| {
+            let values: Vec<f32> = (0..(rows + 1) * k)
+                .map(|i: usize| ((i * seed + i / 23) % 31) as f32 / 64. - 0.25)
+                .collect();
+            let v = Tensor::from_vec(values.clone(), (rows + 1, k), &dev)?
+                .to_dtype(DType::F16)?
+                .narrow(0, 1, rows)?;
+            Ok::<_, candle_core::Error>((v, values))
+        };
+        let (x, xx) = make(b * t, 7)?;
+        let (g, gg) = make(n, 11)?;
+        let (u, uu) = make(n, 17)?;
+        let x = x.reshape((b, t, k))?;
+        dev.synchronize()?;
+        let before = (shaders::native_exec_count(), shaders::submit_count());
+        let y = shaders::try_swiglu_projection(&x, &g, &u)?.expect("fused");
+        assert_eq!(y.dims(), [b, t, n]);
+        assert_eq!(shaders::native_exec_count() - before.0, 1);
+        assert_eq!(shaders::submit_count(), before.1);
+        let out = y
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for r in 0..b * t {
+            for c in [0, 1, 13, n - 1] {
+                let dot = |w: &[f32]| {
+                    round(
+                        (0..k)
+                            .map(|j| xx[(r + 1) * k + j] * w[(c + 1) * k + j])
+                            .sum(),
+                    )
+                };
+                let gate = dot(&gg);
+                let expected = round(round(gate / (1. + (-gate).exp())) * dot(&uu));
+                assert!((expected - out[r * n + c]).abs() < 0.002, "({r},{c})");
+            }
+        }
+        assert!(shaders::try_swiglu_projection(&x, &g, &u.t()?)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn codec_history_and_pointwise_match_scalar() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    let (b, c, len, oc) = (2, 8, 32, 12);
+    for dilation in [1, 3, 9] {
+        let history = 6 * dilation;
+        let width = history + len;
+        let input = values(b * c * width + 1);
+        let filter = values(c * 7 + 1);
+        let point = values(oc * c);
+        let make = |v: &[f32]| Tensor::from_slice(v, v.len(), &dev)?.to_dtype(DType::F16);
+        let x = make(&input)?
+            .narrow(0, 1, b * c * width)?
+            .reshape((b, c, width))?;
+        let w = make(&filter)?.narrow(0, 1, c * 7)?.reshape((c, 1, 7))?;
+        let p = make(&point)?.reshape((oc, c, 1))?;
+        dev.synchronize()?;
+        let before = (shaders::native_exec_count(), shaders::submit_count());
+        let y = x.conv1d(&w, 0, 1, dilation, c)?.conv1d(&p, 0, 1, 1, 1)?;
+        assert_eq!(shaders::native_exec_count() - before.0, 2);
+        assert_eq!(shaders::submit_count(), before.1);
+        let out = y
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .to_vec3::<f32>()?;
+        for (batch, row) in out.iter().enumerate() {
+            for (o, samples) in row.iter().enumerate() {
+                for (t, &v) in samples.iter().enumerate() {
+                    let mut sum = 0.;
+                    for ic in 0..c {
+                        let s = (0..7)
+                            .map(|j| {
+                                input[1 + (batch * c + ic) * width + t + j * dilation]
+                                    * filter[1 + ic * 7 + j]
+                            })
+                            .sum();
+                        sum += half::f16::from_f32(s).to_f32() * point[o * c + ic];
+                    }
+                    assert_eq!(v, half::f16::from_f32(sum).to_f32());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn codec_snake_and_wide_projection() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    if !dev.as_vulkan_device()?.host_shared_memory() {
+        return Ok(());
+    }
+    shaders::set_native_override(Some(true));
+    shaders::set_native_thresholds(Some(0), Some(0));
+    let x = Tensor::from_vec(values(2 * 4 * 32), (2, 4, 32), &dev)?.to_dtype(DType::F16)?;
+    let alpha = Tensor::from_vec(vec![12f32, 0., -0.5, 2., 0.25], (1, 5, 1), &dev)?
+        .to_dtype(DType::F16)?
+        .narrow(1, 1, 4)?;
+    let y = shaders::try_snake(&x, &alpha)?.expect("supported NCT shape");
+    let out = y
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    for (i, v) in values(out.len()).into_iter().enumerate() {
+        let a = [0., -0.5, 2., 0.25][(i / 32) % 4];
+        let expected = v + (a * v).sin().powi(2) / (a + 1e-9);
+        assert!((out[i] - expected).abs() < 0.001);
+    }
+    assert!(shaders::try_snake(&x.narrow(2, 0, 31)?, &alpha)?.is_none());
+    let (k, n) = (512, 4096);
+    let input = values(4 * k);
+    let w = values(k * n);
+    let x = Tensor::from_slice(&input, (4, k), &dev)?.to_dtype(DType::F16)?;
+    let weight = Tensor::from_slice(&w, (k, n), &dev)?.to_dtype(DType::F16)?;
+    dev.synchronize()?;
+    let before = shaders::native_exec_count();
+    let z = x.matmul(&weight)?;
+    assert_eq!(shaders::native_exec_count() - before, 1);
+    let out = z
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .to_vec2::<f32>()?;
+    for (r, row) in out.iter().enumerate() {
+        for col in [0, 2, 13, 257, n - 1] {
+            let sum = (0..k).map(|j| input[r * k + j] * w[j * n + col]).sum();
+            assert_eq!(row[col], half::f16::from_f32(sum).to_f32());
+        }
+    }
+    shaders::set_native_thresholds(None, None);
+    shaders::set_native_override(None);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn packed_rotary_matches_separate_halves() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    if !dev.as_vulkan_device()?.host_shared_memory() {
+        return Ok(());
+    }
+    let (b, t) = (2, 11);
+    let make = |h| {
+        Tensor::from_vec(values(b * t * h * 128), (b, t, h, 128), &dev)?
+            .to_dtype(DType::F16)?
+            .transpose(1, 2)
+    };
+    let q = make(16)?;
+    let k = make(2)?;
+    let table = Tensor::from_vec(values((t + 1) * 128), (t + 1, 128), &dev)?;
+    let cos = table.narrow(0, 0, t)?;
+    let sin = table.narrow(0, 1, t)?;
+    dev.synchronize()?;
+    let before = shaders::native_exec_count();
+    let (oq, ok) = shaders::try_rotary_qk(&q, &k, &cos, &sin)?.expect("supported projections");
+    assert_eq!(shaders::native_exec_count() - before, 1);
+    let cpu = |x: &Tensor| x.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+    for (x, y) in [(&q, oq), (&k, ok)] {
+        let f = cpu(x)?;
+        let swapped = Tensor::cat(&[f.narrow(3, 64, 64)?, f.narrow(3, 0, 64)?], 3)?;
+        let expected = (f.broadcast_mul(&cpu(&cos)?)? + swapped.broadcast_mul(&cpu(&sin)?)?)?;
+        assert_eq!(
+            cpu(&y)?.flatten_all()?.to_vec1::<f32>()?,
+            expected.flatten_all()?.to_vec1::<f32>()?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn packed_depthwise_handles_offsets_dilation_and_partial_workgroups() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    let (batch, channels) = (2, 5);
+    for (len, offset) in [(4, 0), (68, 2), (68, 1), (66, 0), (65, 0)] {
+        for dilation in [1, 2, 3, 9] {
+            let width = len + 6 * dilation;
+            let input = values(offset + batch * channels * width);
+            let filter = values(1 + channels * 7);
+            let make = |v: &[f32]| Tensor::from_slice(v, v.len(), &dev)?.to_dtype(DType::F16);
+            let x = make(&input)?
+                .narrow(0, offset, input.len() - offset)?
+                .reshape((batch, channels, width))?;
+            let w = make(&filter)?
+                .narrow(0, 1, channels * 7)?
+                .reshape((channels, 1, 7))?;
+            dev.synchronize()?;
+            let before = (shaders::native_exec_count(), shaders::submit_count());
+            let y = x.conv1d(&w, 0, 1, dilation, channels)?;
+            assert_eq!(shaders::native_exec_count() - before.0, 1);
+            assert_eq!(shaders::submit_count(), before.1);
+            let actual = y
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(actual.len(), batch * channels * len);
+            for (i, value) in actual.into_iter().enumerate() {
+                let ch = i / len;
+                let expected = (0..7)
+                    .map(|j| {
+                        input[offset + ch * width + i % len + j * dilation]
+                            * filter[1 + ch % channels * 7 + j]
+                    })
+                    .sum();
+                assert_eq!(value, half::f16::from_f32(expected).to_f32());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn dense_codec_tiles_preserve_padding_and_channel_order() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    let (batch, cin, cout) = (2, 5, 12);
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        for (len, taps, pad, d) in [
+            (12, 1, 0, 1),
+            (68, 7, 3, 1),
+            (20, 7, 9, 3),
+            (8, 7, 27, 9),
+            (16, 7, 0, 9),
+            (16, 4, 1, 2),
+        ] {
+            let width = len + (taps - 1) * d - 2 * pad;
+            let input = values(1 + batch * cin * width);
+            let weights = values(1 + cout * cin * taps);
+            let make = |v: &[f32]| {
+                Tensor::from_slice(v, v.len(), &dev)?
+                    .to_dtype(dtype)?
+                    .narrow(0, 1, v.len() - 1)
+            };
+            let x = make(&input)?.reshape((batch, cin, width))?;
+            let w = make(&weights)?.reshape((cout, cin, taps))?;
+            dev.synchronize()?;
+            let before = (shaders::native_exec_count(), shaders::submit_count());
+            let y = x.conv1d(&w, pad, 1, d, 1)?;
+            assert_eq!(shaders::native_exec_count() - before.0, 1);
+            assert_eq!(shaders::submit_count(), before.1);
+            let actual = y
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .to_vec3::<f32>()?;
+            for (n, row) in actual.iter().enumerate() {
+                for (o, channel) in row.iter().enumerate() {
+                    assert_eq!(channel.len(), len);
+                    for (t, &v) in channel.iter().enumerate() {
+                        let mut sum = 0.;
+                        for j in 0..taps {
+                            if let Some(pos) = (t + j * d).checked_sub(pad).filter(|&p| p < width) {
+                                for i in 0..cin {
+                                    sum += input[1 + (n * cin + i) * width + pos]
+                                        * weights[1 + (o * cin + i) * taps + j];
+                                }
+                            }
+                        }
+                        let expected = match dtype {
+                            DType::F16 => half::f16::from_f32(sum).to_f32(),
+                            DType::BF16 => half::bf16::from_f32(sum).to_f32(),
+                            _ => sum,
+                        };
+                        assert_eq!(v, expected, "{dtype:?} {n} {o} {t}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn packed_history_matches_half_pairs_on_fractional_inputs() -> Result<()> {
+    // Unlike the dyadic fixtures, these inputs expose changes to accumulation
+    // rounding before the final F16 store. The odd offset forces the pair path.
+    let device = Device::new_vulkan(0)?;
+    let (channels, len) = (512, 192);
+    let make = |n: usize, scale: f32| {
+        let mut data = Vec::with_capacity(n + 1);
+        data.push(0.);
+        data.extend((0..n).map(|i| ((i * 7 + i / 127) as f32 * scale).sin() * 0.037));
+        Tensor::from_slice(&data, n + 1, &device)?
+            .to_dtype(DType::F16)?
+            .narrow(0, 1, n)
+    };
+    let w = make(channels * 7, 0.31)?.reshape((channels, 1, 7))?;
+    for d in [1, 3, 9] {
+        let width = len + 6 * d;
+        let x = make(channels * width, 0.021)?.reshape((1, channels, width))?;
+        let aligned = Tensor::cat(
+            &[
+                x.narrow(1, 0, channels / 2)?,
+                x.narrow(1, channels / 2, channels / 2)?,
+            ],
+            1,
+        )?;
+        assert_eq!(x.layout().start_offset(), 1);
+        assert_eq!(aligned.layout().start_offset(), 0);
+        let run = |input: &Tensor| {
+            input
+                .conv1d(&w, 0, 1, d, channels)?
+                .flatten_all()?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<half::f16>()
+        };
+        let pairs = run(&x)?;
+        let packed = run(&aligned)?;
+        assert_eq!(pairs.len(), packed.len());
+        for (index, (a, b)) in pairs.iter().zip(packed).enumerate() {
+            assert_eq!(*a, b, "dilation={d} index={index}");
+        }
+    }
+    Ok(())
+}

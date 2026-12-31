@@ -1,0 +1,126 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0) readonly buffer Q { WORD queries[]; };
+layout(set=0,binding=1) readonly buffer K { WORD keys[]; };
+layout(set=0,binding=2) readonly buffer V { WORD values[]; };
+layout(set=0,binding=3) buffer Y { WORD out_data[]; };
+MASK_BUFFER
+layout(push_constant,std430) uniform PC {
+    uint heads; uint tokens; uint width; uint len; uint ratio; uint causal; float scale;
+    uint q0; uint qb; uint qh; uint qt;
+    uint k0; uint kb; uint kh; uint kt;
+    uint v0; uint vb; uint vh; uint vt;
+    uint rows; MASK_STRIDES
+} pc;
+vec2 read_q(uint i) { return READ_Q; }
+vec2 read_k(uint i) { return READ_K; }
+vec2 read_v(uint i) { return READ_V; }
+shared vec2 query[64];
+shared float partial[64];
+shared float scores[256];
+void main() {
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint t = row % pc.tokens;
+    uint h = (row / pc.tokens) % pc.heads;
+    uint batch = row / (pc.heads * pc.tokens);
+    uint q0 = pc.q0 + batch*pc.qb + h*pc.qh + t*pc.qt;
+    uint k0 = pc.k0 + batch*pc.kb + (h/pc.ratio)*pc.kh;
+    uint v0 = pc.v0 + batch*pc.vb + (h/pc.ratio)*pc.vh;
+    uint n = pc.causal==0u ? pc.len : pc.len - pc.tokens + t + 1u;
+    uint pairs = pc.width / 2u;
+    if (lane < pairs) query[lane] = read_q(q0+2u*lane);
+    barrier();
+#ifdef ONE_KEY_PER_LANE
+    // Width 128, 17..64 keys. Keep the dot and weighted sum in input
+    // order, but evaluate each exponential only once per workgroup.
+    if (lane < n) {
+        float s = 0.0;
+        uint base = k0 + lane*pc.kt;
+        for (uint j=0u; j<64u; ++j)
+            s += dot(query[j], read_k(base + 2u*j));
+        scores[lane] = s * pc.scale;
+    }
+    MASK_ADD
+    barrier();
+    float neginf = uintBitsToFloat(0xff800000u);
+    float score = lane < n ? scores[lane] : neginf;
+    partial[lane] = score;
+    barrier();
+    for (uint d=32u; d>0u; d>>=1u) {
+        if (lane < d) partial[lane] = max(partial[lane],partial[lane+d]);
+        barrier();
+    }
+    float largest = partial[0];
+    scores[lane] = largest == neginf ? 0.0 : exp(score - largest);
+    barrier();
+    vec2 result = vec2(0.0);
+    if (largest != neginf) {
+        float denominator = 0.0;
+        uint base = v0 + 2u*lane;
+        uint j = 0u;
+        for (; j+3u<n; j+=4u) {
+            denominator += scores[j];
+            result += scores[j]*read_v(base + j*pc.vt);
+            denominator += scores[j+1u];
+            result += scores[j+1u]*read_v(base + (j+1u)*pc.vt);
+            denominator += scores[j+2u];
+            result += scores[j+2u]*read_v(base + (j+2u)*pc.vt);
+            denominator += scores[j+3u];
+            result += scores[j+3u]*read_v(base + (j+3u)*pc.vt);
+        }
+        for (; j<n; ++j) {
+            denominator += scores[j];
+            result += scores[j]*read_v(base + j*pc.vt);
+        }
+        result /= denominator;
+    }
+    uint i = row*pc.width+2u*lane;
+    STORE_PAIR
+#else
+    // The 5- and 11-token local networks split each dot over four lanes.
+    if (n <= 16u) {
+        uint key = lane % 16u;
+        float s = 0.0;
+        if (key < n) {
+            for (uint j=lane/16u; j<pairs; j+=4u)
+                s += dot(query[j], read_k(k0 + key*pc.kt + 2u*j));
+        }
+        partial[lane] = s;
+        barrier();
+        if (lane < n) {
+            scores[lane] = ((partial[lane] + partial[lane+16u]) +
+                            (partial[lane+32u] + partial[lane+48u])) * pc.scale;
+        }
+    } else {
+        for (uint key=lane; key<n; key+=64u) {
+            float s = 0.0;
+            for (uint j=0u; j<pairs; ++j)
+                s += dot(query[j], read_k(k0 + key*pc.kt + 2u*j));
+            scores[key] = s * pc.scale;
+        }
+    }
+    MASK_ADD
+    barrier();
+    if (lane < pairs) {
+        float largest = scores[0];
+        for (uint j=1u; j<n; ++j) largest = max(largest,scores[j]);
+        vec2 result = vec2(0.0);
+        if (largest == uintBitsToFloat(0xff800000u)) {
+            uint i = row*pc.width+2u*lane;
+            STORE_PAIR
+            return;
+        }
+        float denominator = 0.0;
+        for (uint j=0u; j<n; ++j) {
+            float p = exp(scores[j]-largest);
+            denominator += p;
+            result += p * read_v(v0 + j*pc.vt + 2u*lane);
+        }
+        result /= denominator;
+        uint i = row*pc.width+2u*lane;
+        STORE_PAIR
+    }
+#endif
+}

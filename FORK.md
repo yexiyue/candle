@@ -17,6 +17,32 @@ used by [yexiyue/talechime](https://github.com/yexiyue/talechime) through a work
 
 ## Patches
 
+### Shared GPU inference layers
+
+Local changes, no upstream PR yet.
+
+The [cross-backend benchmark](tools/metal-tts/GPU.md) uses isolated copies
+of three model crates. The shared Candle entry points cover SwiGLU,
+split-half rotary embeddings, Snake/SnakeBeta, grouped attention and
+depthwise conv1d. Vulkan also has packed short matrix kernels. CUDA launches
+the packed linear projection through Candle's existing GEMM and fuses the
+activation. A successful offline CUDA build does not establish GPU performance.
+No production dependency or adapter selection policy has changed.
+
+### Experimental Metal inference layers and causal attention bounds
+
+Local changes, no upstream PR yet. [Three-model report and reproduction](tools/metal-tts/README.md).
+
+- Clamp the causal SDPA tile loop to the true key length. Start causal masking
+  at the first key block crossing the first query's absolute position.
+- Dispatch eligible contiguous, unpadded depthwise conv1d groups together.
+  Keep the existing graph for training, other layouts and unsupported types.
+- Add optional fixed-weight layers in `candle_nn::fused` and a Metal path for
+  packed SwiGLU. RoPE products and the SiLU intermediate retain their
+  activation precision. Snake and SnakeBeta share one channel-wise kernel.
+- Only the isolated, non-publishable copies prepared by `tools/metal-tts`
+  depend on the new APIs. Published TaleChime manifests stay unchanged.
+
 ### `candle-metal-kernels`: 32-row GEMM tile for M up to 32
 
 - Upstream: huggingface/candle#3313 (Metal GEMM Dynamic Tile Selection) added
@@ -87,6 +113,31 @@ upstream.
   CPU broadcast path for both shapes).
 - Effect: CosyVoice3 DiT gate broadcasts. Behaviour-only, no public API
   change in `candle-core` (launcher lives in `candle-metal-kernels`).
+
+### Experimental Vulkan backend for speech inference
+
+This opt-in experiment starts at `02188fcc002560363e4cd549eb734ac95790dff4`.
+It tracks [upstream discussion #3985](https://github.com/huggingface/candle/issues/3985).
+See [VULKAN.md](VULKAN.md) for provenance, operator coverage, probes and limitations.
+Short-context F16/BF16/F32 attention uses the existing candle-nn SDPA API. The
+VoxCPM2 probe applies the attention, SwiGLU, rotary and decoder call-site
+changes to an isolated model copy. See the probe instructions for timing
+and stream continuity measurements.
+The adapted portions of `candle-core` and `candle-nn` are Apache-2.0.
+Keep [NOTICE](NOTICE) and [LICENSE-APACHE](LICENSE-APACHE) with distributions.
+
+The feature adds enum variants and constructors. Consumers matching devices exhaustively
+need a compatibility update. Keep the probes isolated and unpublished. Do not change
+release pins or rely on fork-only APIs in publishable TaleChime crates.
+Default features and Metal policy are unchanged.
+
+### Core conversion and documentation fixes
+
+Local changes, no upstream PR yet.
+
+The Vulkan cast suite exposed recursion in the CPU F8E4M3 conversion to f64.
+Convert through f32 and cover it in the ordinary CPU tests. Escape literal brackets
+in rustdoc so strict documentation checks can run for both crates.
 
 ## Metal verification
 

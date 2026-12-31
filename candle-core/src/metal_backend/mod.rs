@@ -18,6 +18,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 mod device;
+pub mod fused;
 pub use device::{DeviceId, MetalDevice};
 
 pub fn buffer_o<'a>(buffer: &'a Buffer, l: &Layout, dtype: DType) -> BufferOffset<'a> {
@@ -2058,16 +2059,17 @@ impl MetalStorage {
             let dims = shape.dims();
             let (_, d1, d2) = (dims[0], dims[1], dims[2]);
             let strides = rhs_l.stride();
-            let params = if strides[2] == 1 && strides[1] == 0 && strides[0] % d2 == 0 && d1 > 1 {
-                // (block_len, group_len, src_stride); src_stride may exceed
-                // d2 when the rhs is a narrow view (e.g. a slice of a
-                // modulation tensor).
-                Some((d2, d1 * d2, strides[0]))
-            } else if strides[2] % d2 == 0 && strides[1] == 0 && strides[0] == 0 {
-                Some((d2, el_count, strides[2]))
-            } else {
-                None
-            };
+            let params =
+                if strides[2] == 1 && strides[1] == 0 && strides[0].is_multiple_of(d2) && d1 > 1 {
+                    // (block_len, group_len, src_stride); src_stride may exceed
+                    // d2 when the rhs is a narrow view (e.g. a slice of a
+                    // modulation tensor).
+                    Some((d2, d1 * d2, strides[0]))
+                } else if strides[2].is_multiple_of(d2) && strides[1] == 0 && strides[0] == 0 {
+                    Some((d2, el_count, strides[2]))
+                } else {
+                    None
+                };
             if let Some((block_len, group_len, src_stride)) = params {
                 let buffer = device
                     .new_buffer_builder()

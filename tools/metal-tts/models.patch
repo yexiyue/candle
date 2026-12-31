@@ -1,0 +1,651 @@
+--- a/crates/qwen3-tts/src/models/transformer.rs
++++ b/crates/qwen3-tts/src/models/transformer.rs
+@@ -67,6 +67,7 @@
+
+ /// Rotary position embedding (standard RoPE)
+ pub struct RotaryEmbedding {
++    table: candle_nn::fused::RotaryTable,
+     cos: Tensor,
+     sin: Tensor,
+ }
+@@ -86,10 +87,20 @@
+         let cos = freqs.cos()?;
+         let sin = freqs.sin()?;
+
+-        Ok(Self { cos, sin })
++        Ok(Self {
++            table: candle_nn::fused::RotaryTable::new(&cos, &sin)?,
++            cos,
++            sin,
++        })
+     }
+
+     pub fn apply(&self, q: &Tensor, k: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
++        if !q.device().is_cpu() {
++            return Ok((
++                self.table.apply(&q.contiguous()?, offset)?,
++                self.table.apply(&k.contiguous()?, offset)?,
++            ));
++        }
+         let seq_len = q.dim(2)?;
+         let cos = self.cos.i(offset..offset + seq_len)?;
+         let sin = self.sin.i(offset..offset + seq_len)?;
+@@ -199,9 +210,7 @@
+
+ /// Multi-head attention with grouped-query attention and QK normalization
+ pub struct Attention {
+-    q_proj: Linear,
+-    k_proj: Linear,
+-    v_proj: Linear,
++    qkv: Linear,
+     o_proj: Linear,
+     q_norm: RmsNorm,
+     k_norm: RmsNorm,
+@@ -228,9 +237,10 @@
+         let k_norm = rms_norm(head_dim, config.rms_norm_eps, vb.pp("k_norm"))?;
+
+         Ok(Self {
+-            q_proj,
+-            k_proj,
+-            v_proj,
++            qkv: Linear::new(
++                Tensor::cat(&[q_proj.weight(), k_proj.weight(), v_proj.weight()], 0)?,
++                None,
++            ),
+             o_proj,
+             q_norm,
+             k_norm,
+@@ -252,9 +262,14 @@
+         let (batch, seq_len, _) = hidden_states.dims3()?;
+
+         // Project Q, K, V
+-        let q = self.q_proj.forward(hidden_states)?;
+-        let k = self.k_proj.forward(hidden_states)?;
+-        let v = self.v_proj.forward(hidden_states)?;
++        let packed = self.qkv.forward(hidden_states)?;
++        let q_width = self.num_heads * self.head_dim;
++        let kv_width = self.num_kv_heads * self.head_dim;
++        let q = packed.narrow(2, 0, q_width)?.contiguous()?;
++        let k = packed.narrow(2, q_width, kv_width)?.contiguous()?;
++        let v = packed
++            .narrow(2, q_width + kv_width, kv_width)?
++            .contiguous()?;
+
+         // Reshape to [batch, seq, heads, head_dim] for QK norm
+         let q = q.reshape((batch, seq_len, self.num_heads, self.head_dim))?;
+@@ -280,9 +295,11 @@
+             (k, v)
+         };
+
+-        let attn_output = if q.device().is_metal() && attention_mask.is_none() {
+-            // Metal SDPA for decode steps (seq_len=1, no mask needed).
+-            // Fused tiled kernel with native GQA; 2-pass for k_seq >= 1024.
++        let attn_output = if (q.device().is_metal()
++            || (!q.device().is_cpu() && k.dim(2)? <= 256 && self.head_dim <= 128))
++            && attention_mask.is_none()
++        {
++            // GQA with one KV copy per group.
+             // Layout: [B, H, S, D] — already in this form after transpose.
+             let q = q.contiguous()?;
+             let k = k.contiguous()?;
+@@ -345,8 +362,7 @@
+
+ /// MLP block with SwiGLU activation
+ pub struct MLP {
+-    gate_proj: Linear,
+-    up_proj: Linear,
++    proj: candle_nn::fused::SwiGluProjection,
+     down_proj: Linear,
+ }
+
+@@ -356,17 +372,16 @@
+         let intermediate_size = config.intermediate_size;
+
+         Ok(Self {
+-            gate_proj: linear_no_bias(hidden_size, intermediate_size, vb.pp("gate_proj"))?,
+-            up_proj: linear_no_bias(hidden_size, intermediate_size, vb.pp("up_proj"))?,
++            proj: candle_nn::fused::SwiGluProjection::new(
++                linear_no_bias(hidden_size, intermediate_size, vb.pp("gate_proj"))?.weight(),
++                linear_no_bias(hidden_size, intermediate_size, vb.pp("up_proj"))?.weight(),
++            )?,
+             down_proj: linear_no_bias(intermediate_size, hidden_size, vb.pp("down_proj"))?,
+         })
+     }
+
+     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+-        let gate = self.gate_proj.forward(x)?;
+-        let gate = candle_nn::ops::silu(&gate)?;
+-        let up = self.up_proj.forward(x)?;
+-        Ok(self.down_proj.forward(&(gate * up)?)?)
++        Ok(self.down_proj.forward(&self.proj.forward(x)?)?)
+     }
+ }
+
+--- a/crates/qwen3-tts/src/models/talker.rs
++++ b/crates/qwen3-tts/src/models/talker.rs
+@@ -437,7 +437,8 @@
+             .collect::<Result<Vec<_>>>()?;
+
+         // RoPE - use MRoPE if mrope_section is configured
+-        let rope = if let Some(mrope_section) = config.mrope_section {
++        // Text-only positions are identical on all three axes. Reuse the standard table.
++        let rope = if let Some(mrope_section) = config.mrope_section.filter(|_| device.is_cpu()) {
+             RoPEType::Multimodal(MRoPE::new(
+                 config.head_dim,
+                 config.rope_theta,
+@@ -903,7 +904,7 @@
+
+     /// Create new KV caches for generation
+     pub fn new_kv_caches(&self, max_seq: usize) -> Vec<AnyKVCache> {
+-        if (self.device.is_cuda() || self.device.is_metal()) && max_seq > 0 {
++        if !self.device.is_cpu() && max_seq > 0 {
+             let dtype = self.codec_head.weight().dtype();
+             (0..self.config.num_hidden_layers)
+                 .map(|_| {
+--- a/crates/qwen3-tts/src/models/codec/snake_beta.rs
++++ b/crates/qwen3-tts/src/models/codec/snake_beta.rs
+@@ -15,12 +15,7 @@
+ /// Reference: "Neural Networks Fail to Learn Periodic Functions and How to Fix It"
+ /// (<https://arxiv.org/abs/2006.08195>)
+ pub struct SnakeBeta {
+-    /// Learned frequency parameter (exponentiated before use)
+-    alpha: Tensor,
+-    /// Learned magnitude parameter (exponentiated before use)
+-    beta: Tensor,
+-    /// Small constant to prevent division by zero
+-    epsilon: f64,
++    op: candle_nn::fused::Snake,
+ }
+
+ impl SnakeBeta {
+@@ -34,9 +29,7 @@
+         let beta = vb.get((channels,), "beta")?;
+
+         Ok(Self {
+-            alpha,
+-            beta,
+-            epsilon: 1e-9,
++            op: candle_nn::fused::Snake::from_logs(&alpha, &beta)?,
+         })
+     }
+
+@@ -45,9 +38,7 @@
+     /// Alpha and beta should have shape `[channels]`.
+     pub fn from_weights(alpha: Tensor, beta: Tensor) -> Result<Self> {
+         Ok(Self {
+-            alpha,
+-            beta,
+-            epsilon: 1e-9,
++            op: candle_nn::fused::Snake::from_logs(&alpha, &beta)?,
+         })
+     }
+
+@@ -56,24 +47,7 @@
+     /// Input shape: [batch, channels, seq_len]
+     /// Output shape: [batch, channels, seq_len]
+     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+-        // Reshape alpha and beta for broadcasting: [channels] -> [1, channels, 1]
+-        let alpha = self.alpha.unsqueeze(0)?.unsqueeze(2)?;
+-        let beta = self.beta.unsqueeze(0)?.unsqueeze(2)?;
+-
+-        // Exponentiate parameters
+-        let alpha = alpha.exp()?;
+-        let beta = beta.exp()?;
+-
+-        // Compute sin²(alpha * x)
+-        let scaled_x = x.broadcast_mul(&alpha)?;
+-        let sin_term = scaled_x.sin()?.sqr()?;
+-
+-        // Compute 1/(beta + epsilon)
+-        let inv_beta = (beta + self.epsilon)?.recip()?;
+-
+-        // x + (1/beta) * sin²(alpha * x)
+-        let scaled_sin = sin_term.broadcast_mul(&inv_beta)?;
+-        Ok((x + scaled_sin)?)
++        Ok(self.op.forward(x)?)
+     }
+ }
+
+--- a/crates/qwen3-tts/src/synthesis.rs
++++ b/crates/qwen3-tts/src/synthesis.rs
+@@ -92,7 +92,7 @@
+     model_type: Option<ModelType>,
+     /// Device to run inference on
+     device: Device,
+-    /// Compute dtype for talker + code predictor (BF16 on CUDA/Metal, F32 on CPU)
++    /// Compute dtype for talker + code predictor (BF16 on GPU, F32 on CPU)
+     compute_dtype: DType,
+ }
+
+@@ -1391,7 +1391,7 @@
+ ///
+ /// Returns `BF16` for CUDA/Metal (lower memory, faster attention) and `F32` for CPU.
+ pub fn compute_dtype_for_device(device: &Device) -> DType {
+-    if device.is_cuda() || device.is_metal() {
++    if !device.is_cpu() {
+         DType::BF16
+     } else {
+         DType::F32
+--- a/crates/voxcpm/src/attention.rs
++++ b/crates/voxcpm/src/attention.rs
+@@ -49,6 +49,36 @@
+         any(target_os = "windows", target_os = "linux")
+     ))]
+     cuda_tests::capture(q, k, v);
++    if (q.device().is_metal() || (!q.device().is_cpu() && length <= 256))
++        && width == 128
++        && tokens > 0
++        && length >= tokens
++        && (!causal || tokens == 1 || offset.checked_add(tokens) == Some(length))
++    {
++        // Vulkan accepts pair-aligned strided views. Metal and CUDA require
++        // contiguous values for this path.
++        let input = |x: &Tensor| {
++            if x.device().is_metal() || x.device().is_cuda() {
++                x.contiguous()
++            } else if x.stride()[3] != 1
++                || !x.layout().start_offset().is_multiple_of(2)
++                || x.stride()[..3].iter().any(|s| !s.is_multiple_of(2))
++            {
++                x.force_contiguous()
++            } else {
++                Ok(x.clone())
++            }
++        };
++        return candle_nn::ops::sdpa(
++            &input(q)?,
++            &input(k)?,
++            &input(v)?,
++            None,
++            causal && tokens > 1,
++            (width as f32).sqrt().recip(),
++            1.,
++        );
++    }
+     let groups = heads / kv_heads;
+     let repeat = |tensor: &Tensor| {
+         tensor
+--- a/crates/voxcpm/src/codec.rs
++++ b/crates/voxcpm/src/codec.rs
+@@ -1,6 +1,6 @@
+ //! Causal AudioVAE V2. Decoder state holds only receptive fields and overlap tails.
+ use crate::weights::Weights;
+-use candle_core::{DType, Result, Tensor};
++use candle_core::{Result, Tensor};
+
+ struct Conv {
+     weight: Tensor,
+@@ -51,6 +51,11 @@
+         };
+         let k = self.weight.dim(2)?;
+         let y = if self.groups == c && self.weight.dim(0)? == c && self.weight.dim(1)? == 1 {
++            if !full.device().is_cpu() && self.stride == 1 {
++                return full
++                    .conv1d(&self.weight, 0, 1, self.dilation, c)?
++                    .broadcast_add(&self.bias.reshape((1, (), 1))?);
++            }
+             let length = (full.dim(2)? - (k - 1) * self.dilation - 1) / self.stride + 1;
+             if self.stride != 1 {
+                 candle_core::bail!("strided depthwise convolution is unsupported");
+@@ -117,35 +122,26 @@
+         (a + shifted)?.broadcast_add(&self.bias.reshape((1, cout, 1))?)
+     }
+ }
+-fn snake(x: &Tensor, alpha: &Tensor) -> Result<Tensor> {
+-    let dtype = x.dtype();
+-    let f = x.to_dtype(DType::F32)?;
+-    let a = alpha.to_dtype(DType::F32)?;
+-    (&f + f
+-        .broadcast_mul(&a)?
+-        .sin()?
+-        .sqr()?
+-        .broadcast_div(&(&a + 1e-9)?)?)?
+-    .to_dtype(dtype)
+-}
++use candle_core::Module;
++use candle_nn::fused::Snake;
+ struct Residual {
+-    a: Tensor,
+-    b: Tensor,
++    a: Snake,
++    b: Snake,
+     depthwise: Conv,
+     pointwise: Conv,
+ }
+ impl Residual {
+     fn load(w: &mut Weights, p: &str, c: usize, dilation: usize) -> Result<Self> {
+         Ok(Self {
+-            a: w.tensor(&format!("{p}.block.0.alpha"))?,
+-            b: w.tensor(&format!("{p}.block.2.alpha"))?,
++            a: Snake::new(&w.tensor(&format!("{p}.block.0.alpha"))?)?,
++            b: Snake::new(&w.tensor(&format!("{p}.block.2.alpha"))?)?,
+             depthwise: Conv::load(w, &format!("{p}.block.1"), 1, dilation, c, 6 * dilation)?,
+             pointwise: Conv::load(w, &format!("{p}.block.3"), 1, 1, 1, 0)?,
+         })
+     }
+     fn forward(&mut self, x: &Tensor) -> Result<Tensor> {
+-        let y = self.depthwise.forward(&snake(x, &self.a)?)?;
+-        x + self.pointwise.forward(&snake(&y, &self.b)?)?
++        let y = self.depthwise.forward(&self.a.forward(x)?)?;
++        x + self.pointwise.forward(&self.b.forward(&y)?)?
+     }
+     fn reset(&mut self) {
+         self.depthwise.reset();
+@@ -154,12 +150,12 @@
+ }
+ struct EncoderBlock {
+     res: Vec<Residual>,
+-    alpha: Tensor,
++    alpha: Snake,
+     down: Conv,
+ }
+ struct DecoderBlock {
+     res: Vec<Residual>,
+-    alpha: Tensor,
++    alpha: Snake,
+     up: Upsample,
+     scale: Tensor,
+     bias: Tensor,
+@@ -171,7 +167,7 @@
+     dec_first: Conv,
+     dec_proj: Conv,
+     dec: Vec<DecoderBlock>,
+-    last_alpha: Tensor,
++    last_alpha: Snake,
+     last: Conv,
+ }
+ impl Codec {
+@@ -188,7 +184,7 @@
+                 .collect::<Result<_>>()?;
+             enc.push(EncoderBlock {
+                 res,
+-                alpha: w.tensor(&format!("{p}.block.3.alpha"))?,
++                alpha: Snake::new(&w.tensor(&format!("{p}.block.3.alpha"))?)?,
+                 down: Conv::load(w, &format!("{p}.block.4"), s, 1, 1, s)?,
+             });
+             c *= 2;
+@@ -209,7 +205,7 @@
+             let cond = format!("audio_vae.decoder.sr_cond_model.{index}");
+             dec.push(DecoderBlock {
+                 res,
+-                alpha: w.tensor(&format!("{p}.block.0.alpha"))?,
++                alpha: Snake::new(&w.tensor(&format!("{p}.block.0.alpha"))?)?,
+                 up: Upsample::load(w, &format!("{p}.block.1"), s)?,
+                 scale: w
+                     .tensor(&format!("{cond}.scale_embed"))?
+@@ -229,7 +225,7 @@
+             dec_first,
+             dec_proj,
+             dec,
+-            last_alpha: w.tensor("audio_vae.decoder.model.8.alpha")?,
++            last_alpha: Snake::new(&w.tensor("audio_vae.decoder.model.8.alpha")?)?,
+             last: Conv::load(w, "audio_vae.decoder.model.9", 1, 1, 1, 6)?,
+         })
+     }
+@@ -301,7 +297,7 @@
+             for r in &mut b.res {
+                 x = r.forward(&x)?;
+             }
+-            x = b.down.forward(&snake(&x, &b.alpha)?)?;
++            x = b.down.forward(&b.alpha.forward(&x)?)?;
+         }
+         self.mu.forward(&x)
+     }
+@@ -312,18 +308,19 @@
+                 candle_core::bail!("generation cancelled");
+             }
+             x = x.broadcast_mul(&b.scale)?.broadcast_add(&b.bias)?;
+-            x = b.up.forward(&snake(&x, &b.alpha)?)?;
++            x = b.up.forward(&b.alpha.forward(&x)?)?;
+             for r in &mut b.res {
+                 x = r.forward(&x)?;
+             }
+         }
+-        self.last.forward(&snake(&x, &self.last_alpha)?)?.tanh()
++        self.last.forward(&self.last_alpha.forward(&x)?)?.tanh()
+     }
+ }
+
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use candle_core::DType;
+     fn tensor(fixture: &serde_json::Value, key: &str) -> Tensor {
+         let v = &fixture[key];
+         let shape: Vec<usize> = serde_json::from_value(v["shape"].clone()).unwrap();
+--- a/crates/voxcpm/src/transformer.rs
++++ b/crates/voxcpm/src/transformer.rs
+@@ -2,6 +2,32 @@
+ use crate::attention::attention;
+ use crate::weights::{Linear, Weights};
+ use candle_core::{DType, Result, Tensor};
++
++use candle_core::Module;
++use candle_nn::fused::SwiGluProjection;
++
++enum FeedForward {
++    Packed(SwiGluProjection),
++    Separate(Linear, Linear),
++}
++impl FeedForward {
++    fn new(gate: Linear, up: Linear) -> Result<Self> {
++        use candle_core::quantized::QMatMul;
++        if let (QMatMul::Tensor(g), QMatMul::Tensor(u)) = (&gate.mat, &up.mat)
++            && gate.bias.is_none()
++            && up.bias.is_none()
++        {
++            return Ok(Self::Packed(SwiGluProjection::new(g, u)?));
++        }
++        Ok(Self::Separate(gate, up))
++    }
++    fn forward(&self, x: &Tensor) -> Result<Tensor> {
++        match self {
++            Self::Packed(proj) => proj.forward(x),
++            Self::Separate(g, u) => g.forward(x)?.silu()? * u.forward(x)?,
++        }
++    }
++}
+
+ struct Layer {
+     norm: Tensor,
+@@ -10,8 +36,7 @@
+     v: Linear,
+     o: Linear,
+     ffn_norm: Tensor,
+-    gate: Linear,
+-    up: Linear,
++    ffn: FeedForward,
+     down: Linear,
+ }
+ pub(crate) struct Transformer {
+@@ -40,9 +65,12 @@
+     candle_nn::ops::rms_norm(&x.contiguous()?, w, eps as f32)
+ }
+ struct Rope {
++    table: candle_nn::fused::RotaryTable,
+     /// `cos` repeated as `[cos, cos]` so one multiply covers the rotated halves.
++    #[cfg(test)]
+     cos: Tensor,
+     /// `sin` split by the official signs as `[-sin, sin]`.
++    #[cfg(test)]
+     sin: Tensor,
+ }
+ impl Rope {
+@@ -59,7 +87,10 @@
+         let cos = angles.cos()?;
+         let sin = angles.sin()?;
+         Ok(Self {
++            table: candle_nn::fused::RotaryTable::new(&cos, &sin)?,
++            #[cfg(test)]
+             cos: Tensor::cat(&[&cos, &cos], 1)?,
++            #[cfg(test)]
+             sin: Tensor::cat(&[sin.neg()?, sin.clone()], 1)?,
+         })
+     }
+@@ -83,8 +114,10 @@
+                 v: w.linear(&format!("{p}.attn_v"), false)?,
+                 o: w.linear(&format!("{p}.attn_output"), false)?,
+                 ffn_norm: w.tensor(&format!("{p}.ffn_norm.weight"))?,
+-                gate: w.linear(&format!("{p}.ffn_gate"), false)?,
+-                up: w.linear(&format!("{p}.ffn_up"), false)?,
++                ffn: FeedForward::new(
++                    w.linear(&format!("{p}.ffn_gate"), false)?,
++                    w.linear(&format!("{p}.ffn_up"), false)?,
++                )?,
+                 down: w.linear(&format!("{p}.ffn_down"), false)?,
+             });
+         }
+@@ -120,12 +153,7 @@
+             let k = l.k.forward(&h)?.reshape((b, t, 2, 128))?.transpose(1, 2)?;
+             let v = l.v.forward(&h)?.reshape((b, t, 2, 128))?.transpose(1, 2)?;
+             let (q, k) = match &self.rope {
+-                Some(rope) => {
+-                    // One rotation for the stacked heads: same per-element arithmetic
+-                    // as rotating q and k separately, in fewer kernel launches.
+-                    let rotated = rotate(&Tensor::cat(&[&q, &k], 1)?, offset, rope)?;
+-                    (rotated.narrow(1, 0, 16)?, rotated.narrow(1, 16, 2)?)
+-                }
++                Some(rope) => rope.table.apply_qk_f32(&q, &k, offset)?,
+                 None => (q, k),
+             };
+             let (k, v) = if let Some(c) = cache.as_mut() {
+@@ -145,9 +173,7 @@
+                 .reshape((b, t, 2048))?;
+             x = (x + l.o.forward(&attended)?)?;
+             let h = norm(&x, &l.ffn_norm, self.eps)?;
+-            x = (x + l
+-                .down
+-                .forward(&(l.gate.forward(&h)?.silu()? * l.up.forward(&h)?)?)?)?;
++            x = (x + l.down.forward(&l.ffn.forward(&h)?)?)?;
+         }
+         if let Some(c) = cache {
+             c.position += t;
+@@ -156,17 +182,11 @@
+     }
+ }
+
++#[cfg(test)]
+ fn rotate(x: &Tensor, offset: usize, rope: &Rope) -> Result<Tensor> {
+-    let (_, _, t, d) = x.dims4()?;
+-    let cos = rope.cos.narrow(0, offset, t)?.unsqueeze(0)?.unsqueeze(0)?;
+-    let sin = rope.sin.narrow(0, offset, t)?.unsqueeze(0)?.unsqueeze(0)?;
+-    let f = x.to_dtype(DType::F32)?;
+-    let first = f.narrow(3, 0, d / 2)?;
+-    let second = f.narrow(3, d / 2, d / 2)?;
+-    // `f` already holds both halves, so the official `x * cos + rotate_half(x) * sin`
+-    // reduces to one multiply-add pair over the doubled tables.
+-    let swapped = Tensor::cat(&[&second, &first], 3)?;
+-    (f.broadcast_mul(&cos)? + swapped.broadcast_mul(&sin)?)?.to_dtype(x.dtype())
++    rope.table
++        .apply(&x.to_dtype(DType::F32)?, offset)?
++        .to_dtype(x.dtype())
+ }
+
+ #[cfg(test)]
+--- a/crates/omnivoice/src/stage0_qwen3.rs
++++ b/crates/omnivoice/src/stage0_qwen3.rs
+@@ -110,9 +110,10 @@
+             candle_nn::linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("gate_proj"))?;
+         let up =
+             candle_nn::linear_no_bias(cfg.hidden_size, cfg.intermediate_size, vb.pp("up_proj"))?;
+-        let (gate_proj, up_proj, gate_up_proj) = if vb.device().is_cpu()
+-            && vb.dtype() == DType::F32
+-            && candle_core::utils::has_accelerate()
++        let (gate_proj, up_proj, gate_up_proj) = if (!vb.device().is_cpu()
++            || (vb.device().is_cpu()
++                && vb.dtype() == DType::F32
++                && candle_core::utils::has_accelerate()))
+             && matches!(cfg.hidden_act, Activation::Silu)
+             && (cfg.hidden_size, cfg.intermediate_size) == (1024, 3072)
+             && !gate.weight().is_variable()
+@@ -153,6 +154,11 @@
+
+ impl Module for Stage0Qwen3Mlp {
+     fn forward(&self, xs: &Tensor) -> candle_core::Result<Tensor> {
++        if let Some(proj) = &self.gate_up_proj
++            && !xs.device().is_cpu()
++        {
++            return candle_nn::ops::swiglu(&xs.apply(proj)?)?.apply(&self.down_proj);
++        }
+         let (lhs, rhs) = if let Some(proj) = &self.gate_up_proj
+             && xs.device().is_cpu()
+             && xs.dtype() == DType::F32
+@@ -247,11 +253,10 @@
+         let k = self.k_proj.forward(xs)?;
+         let v = self.v_proj.forward(xs)?;
+
+-        let (q, k) = if xs.device().is_metal() {
++        let (q, k) = if !xs.device().is_cpu() {
+             // The fused rope kernel for the sequence-first layout reads the
+             // layout the projections already produce, so q and k never need a
+-            // head-major copy.  The transposed view below is what the
+-            // attention kernel reads; it accepts strided q/k/v.
++            // head-major copy until a backend explicitly requires it.
+             let q = q.reshape((batch, seq_len, self.num_heads, self.head_dim))?;
+             let k = k.reshape((batch, seq_len, self.num_kv_heads, self.head_dim))?;
+             let q = apply_rms_norm(&self.q_norm, &q)?;
+@@ -309,10 +314,19 @@
+         ))]
+         cuda_attribution::capture(&q, &k, &v, attention_mask)?;
+         let scale = 1.0f64 / (self.head_dim as f64).sqrt();
+-        // The fused SDPA kernel only exists on Metal; CPU keeps the manual
+-        // score-matrix path.
+-        if q.device().is_metal() {
+-            // Metal SDPA maps query heads to KV heads directly for GQA.
++        // Short GPU sequences use native grouped KV attention.
++        if q.device().is_metal()
++            || (!q.device().is_cpu() && k.dim(2)? <= 256 && self.head_dim <= 128)
++        {
++            if q.device().is_cuda() {
++                return attention_sdpa(
++                    &q.contiguous()?,
++                    &k.contiguous()?,
++                    &v.contiguous()?,
++                    attention_mask,
++                    scale as f32,
++                );
++            }
+             return attention_sdpa(&q, &k, &v, attention_mask, scale as f32);
+         }
+         if let Some(context) = cuda_grouped_attention(&q, &k, &v, attention_mask, scale)? {
+@@ -637,7 +651,7 @@
+ /// (relative RMS 2.9e-4 for both, see the metal tests). Other devices keep
+ /// the layer-norm path so f16/bf16 stays HuggingFace compatible.
+ fn apply_rms_norm(norm: &RmsNorm, xs: &Tensor) -> Result<Tensor> {
+-    if xs.device().is_metal() || !matches!(xs.dtype(), DType::F16 | DType::BF16) {
++    if !xs.device().is_cpu() || !matches!(xs.dtype(), DType::F16 | DType::BF16) {
+         Ok(norm.forward(xs)?)
+     } else {
+         Ok(norm.forward_diff(xs)?)
+--- a/crates/omnivoice/src/stage1_model.rs
++++ b/crates/omnivoice/src/stage1_model.rs
+@@ -252,7 +252,7 @@
+
+ #[derive(Debug, Clone)]
+ struct Snake1d {
+-    alpha: Tensor,
++    op: candle_nn::fused::Snake,
+ }
+
+ impl Snake1d {
+@@ -261,7 +261,9 @@
+             Ok(alpha) => alpha,
+             Err(_) => ws.get((channels, 1), "alpha")?.reshape((1, channels, 1))?,
+         };
+-        Ok(Self { alpha })
++        Ok(Self {
++            op: candle_nn::fused::Snake::new(&alpha)?,
++        })
+     }
+ }
+
+@@ -269,8 +271,6 @@
+     fn forward(&self, xs: &Tensor) -> CandleResult<Tensor> {
+         let xs_shape = xs.shape();
+         let xs = xs.flatten_from(2)?;
+-        let sin = self.alpha.broadcast_mul(&xs)?.sin()?;
+-        let sin = (&sin * &sin)?;
+-        (xs + (&self.alpha + 1e-9)?.recip()?.broadcast_mul(&sin)?)?.reshape(xs_shape)
++        self.op.forward(&xs)?.reshape(xs_shape)
+     }
+ }

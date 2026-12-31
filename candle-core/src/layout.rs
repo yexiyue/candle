@@ -392,7 +392,7 @@ impl LayoutRange {
 /// How two layouts over the same allocation relate.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum LayoutRelation {
-    /// Simple assignment. x[i] += x[i]
+    /// Simple assignment. `x[i] += x[i]`
     Identical,
     /// Completely distinct layouts.
     Disjoint,

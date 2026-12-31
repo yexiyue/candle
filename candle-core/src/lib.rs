@@ -177,3 +177,8 @@ impl<M: Module> ModuleT for M {
         self.forward(xs)
     }
 }
+
+#[cfg(feature = "vulkan")]
+pub mod vulkan_backend;
+#[cfg(feature = "vulkan")]
+pub use vulkan_backend::{VulkanDevice, VulkanStorage};

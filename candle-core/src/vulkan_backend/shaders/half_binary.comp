@@ -1,0 +1,26 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set=0,binding=0) readonly buffer L { uint lhs[]; };
+layout(set=0,binding=1) readonly buffer R { uint rhs[]; };
+layout(set=0,binding=2) buffer O { uint y[]; };
+layout(push_constant, std430) uniform PC {
+    uint pairs; uint rank; uint off_l; uint off_r;
+    uint dims[6]; uint s0[6]; uint s1[6];
+} pc;
+float evaluate(uint i) {
+    uint il=pc.off_l;
+    uint ir=pc.off_r;
+    for (int d=int(pc.rank)-1; d>=0; --d) {
+        uint c=i%pc.dims[d];
+        i/=pc.dims[d];
+        il+=c*pc.s0[d];
+        ir+=c*pc.s1[d];
+    }
+    float a=unpackHalf2x16(lhs[il/2u])[il%2u];
+    float b=unpackHalf2x16(rhs[ir/2u])[ir%2u];
+    return EXPR;
+}
+void main() {
+    for (uint i=gl_GlobalInvocationID.x; i<pc.pairs; i+=gl_NumWorkGroups.x*256u)
+        y[i]=packHalf2x16(vec2(evaluate(2u*i),evaluate(2u*i+1u)));
+}

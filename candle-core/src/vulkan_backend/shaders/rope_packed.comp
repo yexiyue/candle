@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x=256) in;
+layout(set=0,binding=0) readonly buffer X { uint x[]; };
+layout(set=0,binding=1) readonly buffer C { uint cosines[]; };
+layout(set=0,binding=2) readonly buffer S { uint sines[]; };
+layout(set=0,binding=3) buffer Y { uint y[]; };
+layout(push_constant,std430) uniform PC {
+    uint count; uint pairs; uint tokens; uint heads;
+    uint x0; uint c0; uint s0;
+} pc;
+void main(){
+    for(uint i=gl_GlobalInvocationID.x;i<pc.count;i+=gl_NumWorkGroups.x*256u){
+        uint row=i/pc.pairs;
+        uint j=i+row*pc.pairs;
+        uint pos=(row/pc.heads%pc.tokens)*pc.pairs+i%pc.pairs;
+        vec2 a=unpackHalf2x16(x[pc.x0+j]);
+        vec2 b=unpackHalf2x16(x[pc.x0+j+pc.pairs]);
+        vec2 c=unpackHalf2x16(cosines[pc.c0+pos]);
+        vec2 s=unpackHalf2x16(sines[pc.s0+pos]);
+        y[j]=packHalf2x16(a*c-b*s);
+        y[j+pc.pairs]=packHalf2x16(a*s+b*c);
+    }
+}

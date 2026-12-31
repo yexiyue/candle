@@ -1,6 +1,11 @@
 use crate::layout::LayoutRelation;
 use crate::op::{BackpropOp, Op};
 use crate::tensor::from_storage;
+#[cfg(feature = "vulkan")]
+use crate::{
+    backend::{BackendDevice, BackendStorage},
+    VulkanStorage,
+};
 use crate::{bail, CpuStorage, CudaStorage, Layout, MetalStorage, Result, Shape, Storage, Tensor};
 use std::sync::Arc;
 
@@ -31,6 +36,16 @@ pub trait CustomOp1 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        storage: &VulkanStorage,
+        layout: &Layout,
+    ) -> Result<(VulkanStorage, Shape)> {
+        let (out, shape) = storage.with_cpu_view(|cpu| self.cpu_fwd(cpu, layout))?;
+        Ok((storage.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 
     /// This function takes as argument the argument `arg` used in the forward pass, the result
@@ -80,6 +95,19 @@ pub trait CustomOp2 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &VulkanStorage,
+        l1: &Layout,
+        s2: &VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(VulkanStorage, Shape)> {
+        let (out, shape) =
+            s1.with_cpu_view(|c1| s2.with_cpu_view(|c2| self.cpu_fwd(c1, l1, c2, l2)))?;
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 
     fn bwd(
@@ -138,6 +166,22 @@ pub trait CustomOp3 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &VulkanStorage,
+        l1: &Layout,
+        s2: &VulkanStorage,
+        l2: &Layout,
+        s3: &VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(VulkanStorage, Shape)> {
+        let (out, shape) = s1.with_cpu_view(|c1| {
+            s2.with_cpu_view(|c2| s3.with_cpu_view(|c3| self.cpu_fwd(c1, l1, c2, l2, c3, l3)))
+        })?;
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 
     fn bwd(
@@ -271,6 +315,13 @@ pub trait InplaceOp1 {
             format!("no metal implementation for {}", self.name()).into(),
         ))
     }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(&self, storage: &mut VulkanStorage, layout: &Layout) -> Result<()> {
+        let mut cpu = storage.to_cpu_storage()?;
+        self.cpu_fwd(&mut cpu, layout)?;
+        storage.overwrite_from_cpu(&cpu)
+    }
 }
 
 /// In-place ops that can be defined in user-land.
@@ -334,6 +385,17 @@ pub trait InplaceOpN<const N: usize> {
         bail!("no metal implementation for {}", self.name())
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        dst: &mut VulkanStorage,
+        dst_l: &Layout,
+        srcs: [(&VulkanStorage, &Layout); N],
+    ) -> Result<()> {
+        let _ = (dst, dst_l, srcs);
+        bail!("no vulkan implementation for {}", self.name())
+    }
+
     fn metal_fwd_aliased(
         &self,
         dst: &mut MetalStorage,
@@ -342,6 +404,17 @@ pub trait InplaceOpN<const N: usize> {
     ) -> Result<()> {
         let _ = (dst, dst_l, srcs);
         bail!("no aliased metal implementation for {}", self.name())
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd_aliased(
+        &self,
+        dst: &mut VulkanStorage,
+        dst_l: &Layout,
+        srcs: [(Src<'_, VulkanStorage>, &Layout); N],
+    ) -> Result<()> {
+        let _ = (dst, dst_l, srcs);
+        bail!("no aliased vulkan implementation for {}", self.name())
     }
 }
 
@@ -428,6 +501,8 @@ impl<C: InplaceOp1> InplaceOpN<0> for C {
     forward_op1!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op1!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op1!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    #[cfg(feature = "vulkan")]
+    forward_op1!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
 
 macro_rules! forward_op2 {
@@ -467,6 +542,8 @@ impl<C: InplaceOp2> InplaceOpN<1> for C {
     forward_op2!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op2!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op2!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    #[cfg(feature = "vulkan")]
+    forward_op2!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
 
 pub trait InplaceOp2 {
@@ -505,6 +582,20 @@ pub trait InplaceOp2 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &mut VulkanStorage,
+        l1: &Layout,
+        s2: &VulkanStorage,
+        l2: &Layout,
+    ) -> Result<()> {
+        let mut c1 = s1.to_cpu_storage()?;
+        let c2 = s2.to_cpu_storage()?;
+        self.cpu_fwd(&mut c1, l1, &c2, l2)?;
+        s1.overwrite_from_cpu(&c1)
     }
 }
 
@@ -547,6 +638,8 @@ impl<C: InplaceOp3> InplaceOpN<2> for C {
     forward_op3!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op3!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op3!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    #[cfg(feature = "vulkan")]
+    forward_op3!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
 
 pub trait InplaceOp3 {
@@ -594,6 +687,23 @@ pub trait InplaceOp3 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &mut VulkanStorage,
+        l1: &Layout,
+        s2: &VulkanStorage,
+        l2: &Layout,
+        s3: &VulkanStorage,
+        l3: &Layout,
+    ) -> Result<()> {
+        let mut c1 = s1.to_cpu_storage()?;
+        let c2 = s2.to_cpu_storage()?;
+        let c3 = s3.to_cpu_storage()?;
+        self.cpu_fwd(&mut c1, l1, &c2, l2, &c3, l3)?;
+        s1.overwrite_from_cpu(&c1)
     }
 }
 

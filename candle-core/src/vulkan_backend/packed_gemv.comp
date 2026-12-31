@@ -1,0 +1,27 @@
+#version 450
+// Four independent output pairs per group. Reduce 8 partial dots per pair.
+layout(local_size_x=32) in;
+layout(set=0,binding=0) readonly buffer X { uvec2 x[]; };
+layout(set=0,binding=1) readonly buffer W { uvec2 w[]; };
+layout(set=0,binding=2) buffer Y { uint y[]; };
+layout(push_constant,std430) uniform PC { uint n; uint k; uint x0; uint w0; } pc;
+shared vec2 sums[32];
+vec4 unpack4(uvec2 v) { return vec4(unpackHalf2x16(v.x),unpackHalf2x16(v.y)); }
+void main(){
+    uint lane=gl_LocalInvocationID.x;
+    uint col=gl_GlobalInvocationID.x/8u;
+    uint row=gl_WorkGroupID.y;
+    uint base=pc.w0+2u*col*pc.k;
+    vec2 sum=vec2(0.);
+    for(uint j=lane%8u;j<pc.k;j+=8u){
+        vec4 v=unpack4(x[pc.x0+row*pc.k+j]);
+        sum+=vec2(dot(v,unpack4(w[base+j])),dot(v,unpack4(w[base+pc.k+j])));
+    }
+    sums[lane]=sum;
+    barrier();
+    if(lane%8u==0u){
+        vec2 a=(sums[lane]+sums[lane+1u])+(sums[lane+2u]+sums[lane+3u]);
+        vec2 b=(sums[lane+4u]+sums[lane+5u])+(sums[lane+6u]+sums[lane+7u]);
+        y[row*pc.n+col]=packHalf2x16(a+b);
+    }
+}

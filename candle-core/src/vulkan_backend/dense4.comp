@@ -1,0 +1,48 @@
+#version 450
+// NCT stride-one convolution. Share four adjacent input samples across
+// four output channels. Accumulate in tap-major, then input-channel order.
+layout(local_size_x=64) in;
+layout(set=0,binding=0) readonly buffer X { uint x[]; };
+layout(set=0,binding=1) readonly buffer W { uint w[]; };
+layout(set=0,binding=2) buffer Y { uint y[]; };
+layout(push_constant,std430) uniform PC {
+    uint n; uint width; uint out_width; uint cin; uint cout; uint taps;
+    uint step; uint pad; uint dilation; uint groups; uint wg;
+    uint x0; uint xb; uint xc; uint xt;
+    uint w0; uint wo; uint wi; uint wt;
+} pc;
+// HELPERS
+void main() {
+    uint stride=pc.out_width/4u;
+    for (uint tile=gl_GlobalInvocationID.x; tile<pc.n/16u; tile+=gl_NumWorkGroups.x*64u) {
+        uint t=(tile%stride)*4u;
+        uint ch=tile/stride*4u;
+        uint x0=pc.x0+(ch/pc.cout)*pc.cin*pc.width;
+        uint pitch=pc.cin*pc.taps;
+        uint w0=pc.w0+(ch%pc.cout)*pitch;
+        vec4 a=vec4(0.), b=vec4(0.), c=vec4(0.), d=vec4(0.);
+        for (uint j=0u; j<pc.taps; ++j) {
+            // Unsigned underflow naturally masks the left padding.
+            uint pos=t+j*pc.dilation-pc.pad;
+            if (pos>=pc.width && pos+3u>=pc.width) continue;
+            for (uint i=0u; i<pc.cin; ++i) {
+                uint p=x0+i*pc.width+pos;
+                vec4 v=vec4(0.);
+                if (pos<pc.width) v.x=load_x(p);
+                if (pos+1u<pc.width) v.y=load_x(p+1u);
+                if (pos+2u<pc.width) v.z=load_x(p+2u);
+                if (pos+3u<pc.width) v.w=load_x(p+3u);
+                uint q=w0+i*pc.taps+j;
+                a+=v*load_w(q);
+                b+=v*load_w(q+pitch);
+                c+=v*load_w(q+2u*pitch);
+                d+=v*load_w(q+3u*pitch);
+            }
+        }
+        uint o=ch*pc.out_width+t;
+        store4(o,a);
+        store4(o+pc.out_width,b);
+        store4(o+2u*pc.out_width,c);
+        store4(o+3u*pc.out_width,d);
+    }
+}

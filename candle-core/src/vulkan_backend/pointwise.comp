@@ -1,0 +1,41 @@
+#version 450
+// NCT 1x1 convolution. Reuse each group of four weights across four
+// time steps and share every input vector between four output channels.
+layout(local_size_x=64) in;
+layout(set=0,binding=0) readonly buffer X { uvec2 x[]; };
+layout(set=0,binding=1) readonly buffer W { uvec2 w[]; };
+layout(set=0,binding=2) buffer Y { uvec2 y[]; };
+layout(push_constant,std430) uniform PC {
+    uint n; uint width; uint out_width; uint cin; uint cout; uint taps;
+    uint step; uint pad; uint dilation; uint groups; uint wg;
+    uint x0; uint xb; uint xc; uint xt;
+    uint w0; uint wo; uint wi; uint wt;
+} pc;
+vec4 unpack4(uvec2 q) { return vec4(unpackHalf2x16(q.x),unpackHalf2x16(q.y)); }
+uvec2 pack4(vec4 v) { return uvec2(packHalf2x16(v.xy),packHalf2x16(v.zw)); }
+void main(){
+    uint stride=pc.width/4u;
+    uint pitch=pc.cin/4u;
+    for (uint tile=gl_GlobalInvocationID.x; tile<pc.n/16u; tile+=gl_NumWorkGroups.x*64u) {
+        uint t=tile%stride;
+        uint ch=tile/stride*4u;
+        uint x0=pc.x0/4u+(ch/pc.cout)*pc.cin*stride+t;
+        uint w0=pc.w0/4u+(ch%pc.cout)*pitch;
+        vec4 a=vec4(0.), b=vec4(0.), c=vec4(0.), d=vec4(0.);
+        for(uint i=0u; i<pitch; i++) {
+            vec4 wa=unpack4(w[w0+i]);
+            vec4 wb=unpack4(w[w0+i+pitch]);
+            vec4 wc=unpack4(w[w0+i+pitch*2u]);
+            vec4 wd=unpack4(w[w0+i+pitch*3u]);
+            for(uint j=0u; j<4u; ++j) {
+                vec4 v=unpack4(x[x0+(4u*i+j)*stride]);
+                a+=v*wa[j]; b+=v*wb[j]; c+=v*wc[j]; d+=v*wd[j];
+            }
+        }
+        uint out0=ch*stride+t;
+        y[out0]=pack4(a);
+        y[out0+stride]=pack4(b);
+        y[out0+stride*2u]=pack4(c);
+        y[out0+stride*3u]=pack4(d);
+    }
+}

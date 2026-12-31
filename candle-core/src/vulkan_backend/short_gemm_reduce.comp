@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(set=0,binding=0) readonly buffer X { vec2 sums[]; };
+layout(set=0,binding=1) buffer Y { uint result[]; };
+layout(push_constant, std430) uniform PC { uint pairs; uint parts; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.pairs) return;
+    vec2 total = vec2(0.0);
+    for (uint j=0u; j<pc.parts; ++j)
+        total += sums[j*pc.pairs+i];
+    result[i] = packHalf2x16(total);
+}

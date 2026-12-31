@@ -123,18 +123,28 @@ fn from_raw_data<T: super::GgmlType + Send + Sync + 'static>(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<super::QTensor> {
+    #[cfg(feature = "vulkan")]
+    if let Device::Vulkan(d) = device {
+        // GPU upload consumes bytes. Never form a typed slice over unaligned GGUF data.
+        let bytes = raw_data
+            .get(..size_in_bytes)
+            .ok_or_else(|| crate::Error::Msg("truncated Vulkan GGML tensor".into()))?;
+        return super::QTensor::new(super::vulkan::load_quantized(d, T::DTYPE, bytes)?, dims);
+    }
     let raw_data_ptr = raw_data.as_ptr();
     let n_blocks = size_in_bytes / std::mem::size_of::<T>();
     let data = unsafe { std::slice::from_raw_parts(raw_data_ptr as *const T, n_blocks) };
     let data: QStorage = match device {
         Device::Cpu => QStorage::Cpu(Box::new(data.to_vec())),
+        #[cfg(feature = "vulkan")]
+        Device::Vulkan(_) => unreachable!("handled before typed conversion"),
         Device::Metal(metal) => super::metal::load_quantized(metal, data)?,
         Device::Cuda(cuda) => super::cuda::load_quantized(cuda, data)?,
     };
     super::QTensor::new(data, dims)
 }
 
-/// Creates a [Tensor] from a raw GGML tensor.
+/// Creates a [`super::QTensor`] from a raw GGML tensor.
 pub fn qtensor_from_ggml(
     ggml_dtype: GgmlDType,
     raw_data: &[u8],

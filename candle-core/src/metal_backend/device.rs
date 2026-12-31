@@ -301,7 +301,7 @@ impl MetalDevice {
         Ok(new_buffer)
     }
 
-    /// Create a metal GPU capture trace on [`path`].
+    /// Create a Metal GPU capture trace at `path`.
     pub fn capture<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let capture = unsafe { MTLCaptureManager::sharedCaptureManager() };
         let descriptor = MTLCaptureDescriptor::new();

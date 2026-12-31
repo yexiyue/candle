@@ -1,0 +1,37 @@
+--- a/crates/voxcpm/src/attention.rs
++++ b/crates/voxcpm/src/attention.rs
+@@ -49,6 +49,34 @@
+         any(target_os = "windows", target_os = "linux")
+     ))]
+     cuda_tests::capture(q, k, v);
++    // Isolated Candle fork probe. Restrict the fast path to supported
++    // layouts and canonical right-aligned cache masks.
++    if q.device().is_vulkan()
++        && matches!(q.dtype(), DType::F16 | DType::F32)
++        && q.dtype() == k.dtype()
++        && k.dtype() == v.dtype()
++        && width == 128
++        && length > 0
++        && length <= 256
++        && tokens > 0
++        && (!causal || tokens == 1 || offset.checked_add(tokens) == Some(length))
++        && [q, k, v].iter().all(|x| {
++            x.stride()[3] == 1
++                && x.layout().start_offset().is_multiple_of(2)
++                && x.stride()[..3].iter().all(|s| s.is_multiple_of(2))
++        })
++        && std::env::var_os("VOX_UNFUSED").is_none()
++    {
++        return candle_nn::ops::sdpa(
++            q,
++            k,
++            v,
++            None,
++            causal && tokens > 1,
++            (width as f32).sqrt().recip(),
++            1.,
++        );
++    }
+     let groups = heads / kv_heads;
+     let repeat = |tensor: &Tensor| {
+         tensor

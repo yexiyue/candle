@@ -2062,8 +2062,11 @@ template <
 
   int kb_lim = params->NK;
 
+  // Bound the last partial query tile by the actual key length. Otherwise
+  // BQ > BK can advance the K/V loaders beyond the final (safe) block.
+  const int first_query = int(tid.x) * BQ + params->qL_off;
   if (do_causal) {
-    int q_max = (tid.x + 1) * BQ + params->qL_off;
+    int q_max = min(first_query + int(BQ), params->kL);
     kb_lim = (q_max + BK - 1) / BK;
   }
 
@@ -2118,7 +2121,7 @@ template <
     }
 
     // Mask out if causal
-    if (do_causal && kb >= (kb_lim - (BQ + BK - 1) / BK - int(!align_K))) {
+    if (do_causal && (kb + 1) * BK > first_query + 1) {
       using stile_t = decltype(Stile);
       using selem_t = typename stile_t::elem_type;
       constexpr auto neg_inf = -metal::numeric_limits<selem_t>::infinity();

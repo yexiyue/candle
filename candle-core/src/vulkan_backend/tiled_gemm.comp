@@ -1,0 +1,75 @@
+#version 450
+// One 8 x 8 workgroup owns a 32 x 32 output tile of X * W^T.
+// Each shared-memory slot contains four consecutive halfs along K.
+// Padding by one slot staggers consecutive K slices across memory banks.
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0,binding=0) readonly buffer X { uvec2 x[]; };
+layout(set=0,binding=1) readonly buffer W { uvec2 w[]; };
+layout(set=0,binding=2) buffer Y { uvec2 y[]; };
+layout(push_constant,std430) uniform PC {
+    uint m; uint n; uint k; uint x0; uint w0;
+} pc;
+shared uvec2 a[8 * 33];
+shared uvec2 b[8 * 33];
+
+vec4 decode(uvec2 v) {
+    return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+}
+
+// Columns of weights correspond to output features. Accumulate in the
+// original K order, including across register tiles and workgroup barriers.
+vec4 accumulate(vec4 sum, vec4 v, mat4 weights) {
+    sum += v.x * weights[0];
+    sum += v.y * weights[1];
+    sum += v.z * weights[2];
+    sum += v.w * weights[3];
+    return sum;
+}
+
+mat4 step4(mat4 tile, uint j) {
+    uint ia = j * 33u + gl_LocalInvocationID.y * 4u;
+    uint ib = j * 33u + gl_LocalInvocationID.x * 4u;
+    mat4 weights = transpose(mat4(decode(b[ib]), decode(b[ib+1u]),
+                                   decode(b[ib+2u]), decode(b[ib+3u])));
+    return mat4(accumulate(tile[0], decode(a[ia]), weights),
+                accumulate(tile[1], decode(a[ia+1u]), weights),
+                accumulate(tile[2], decode(a[ia+2u]), weights),
+                accumulate(tile[3], decode(a[ia+3u]), weights));
+}
+
+void store_row(uint r, uint c, vec4 v) {
+    if (r < pc.m && c < pc.n)
+        y[(r*pc.n+c)/4u] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y * 32u;
+    uint col = gl_WorkGroupID.x * 32u;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    mat4 tile = mat4(0.0);
+    for (uint k=0u; k<pc.k; k+=32u) {
+        // Duplicate valid edge rows for the final tile. All lanes must reach
+        // both barriers even when their output is outside the matrix.
+        for (uint i=ty; i<32u; i+=8u) {
+            uint ix = min(row+i, pc.m-1u);
+            uint iw = min(col+i, pc.n-1u);
+            a[tx*33u+i] = x[(pc.x0 + ix*pc.k + k)/4u + tx];
+            b[tx*33u+i] = w[(pc.w0 + iw*pc.k + k)/4u + tx];
+        }
+        barrier();
+        for (uint j=0u; j<8u; j+=4u) {
+            tile = step4(tile, j);
+            tile = step4(tile, j+1u);
+            tile = step4(tile, j+2u);
+            tile = step4(tile, j+3u);
+        }
+        barrier();
+    }
+    uint r = row + ty*4u;
+    uint c = col + tx*4u;
+    store_row(r, c, tile[0]);
+    store_row(r+1u, c, tile[1]);
+    store_row(r+2u, c, tile[2]);
+    store_row(r+3u, c, tile[3]);
+}

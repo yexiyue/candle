@@ -6,10 +6,13 @@ description.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-license.workspace = true
+# This fork includes Apache-2.0 Vulkan sources. See NOTICE.
+license = "Apache-2.0"
 readme = "README.md"
 
 [dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"], optional = true }
+naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out"], optional = true }
 accelerate-src = { workspace = true, optional = true }
 byteorder = { workspace = true }
 candle-kernels = { workspace = true, optional = true }
@@ -45,6 +48,7 @@ clap = { workspace = true }
 criterion = { workspace = true }
 
 [features]
+vulkan = ["dep:ash", "dep:naga"]
 default = []
 cuda = ["cudarc", "dep:candle-kernels"]
 cutile = ["cuda", "dep:cutile"]

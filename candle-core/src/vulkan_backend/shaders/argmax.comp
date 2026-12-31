@@ -1,0 +1,60 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set=0,binding=0) readonly buffer Input { uint x[]; };
+layout(set=0,binding=1) buffer Output { uint ids[]; };
+#ifdef WITH_VALUES
+layout(set=0,binding=2) buffer Scores { uint values[]; };
+#endif
+layout(push_constant, std430) uniform PC {
+    uint rows; uint cols; uint off;
+} pc;
+
+shared uvec2 best[256];
+
+// Compare ordered IEEE bits to preserve subnormals and signed-zero ties.
+// Candle starts with column zero and replaces only on strict greater-than.
+// Thus a leading NaN wins and all subsequent NaNs are ignored.
+uvec2 candidate(uint base, uint c) {
+    uint i = base + c;
+#ifdef PACKED
+    uint bits = (x[i >> 1u] >> ((i & 1u) * 16u)) << 16u;
+#else
+    uint bits = x[i];
+#endif
+    uint mag = bits & 0x7fffffffu;
+    if (mag > INFINITY_BITS) {
+        return uvec2(c == 0u ? 0xffffffffu : 0u, c);
+    }
+    uint key = (bits >> 31u) != 0u ? 0x80000000u - mag : 0x80000000u + mag;
+    return uvec2(key, c);
+}
+
+uvec2 winner(uvec2 a, uvec2 b) {
+    return (b.x > a.x || (a.x == b.x && b.y < a.y)) ? b : a;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint row = gl_WorkGroupID.x; row < pc.rows; row += gl_NumWorkGroups.x) {
+        uint base = pc.off + row * pc.cols;
+        uvec2 acc = uvec2(0u, 0u);
+        for (uint c = t; c < pc.cols; c += 256u) {
+            acc = winner(acc, candidate(base, c));
+        }
+        best[t] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s) {
+                best[t] = winner(best[t], best[t + s]);
+            }
+            barrier();
+        }
+        if (t == 0u) {
+            ids[row] = best[0].y;
+#ifdef WITH_VALUES
+            values[row] = x[base + best[0].y];
+#endif
+        }
+        barrier();
+    }
+}

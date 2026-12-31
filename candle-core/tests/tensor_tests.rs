@@ -2280,3 +2280,10 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+#[test]
+fn fp8_to_f64_is_non_recursive() -> Result<()> {
+    let x = Tensor::new(&[0.5f32, -1.25, 2.0], &Device::Cpu)?.to_dtype(DType::F8E4M3)?;
+    assert_eq!(x.to_dtype(DType::F64)?.to_vec1::<f64>()?, [0.5, -1.25, 2.0]);
+    Ok(())
+}

@@ -120,6 +120,11 @@ fn quantized_matmul(device: &Device) -> Result<()> {
     let matmul = quantized::QMatMul::from_qtensor(qtensor)?;
     let res = matmul.forward(&lhs)?;
     match device {
+        #[cfg(feature = "vulkan")]
+        Device::Vulkan(_) => assert_eq!(
+            to_vec2_round(&res, 0)?.concat(),
+            dst.iter().map(|v| v.round()).collect::<Vec<_>>()
+        ),
         Device::Metal(_) => assert_eq!(
             to_vec2_round(&res, 0)?,
             &[
@@ -184,6 +189,11 @@ fn quantized_matmul_neg(device: &Device) -> Result<()> {
     let matmul = quantized::QMatMul::from_qtensor(qtensor)?;
     let res = matmul.forward(&lhs)?;
     match device {
+        #[cfg(feature = "vulkan")]
+        Device::Vulkan(_) => assert_eq!(
+            to_vec2_round(&res, 0)?.concat(),
+            dst.iter().map(|v| v.round()).collect::<Vec<_>>()
+        ),
         Device::Metal(_) => assert_eq!(
             to_vec2_round(&res, 0)?,
             &[

@@ -193,6 +193,22 @@ impl Tensor {
         if groups == 1 {
             self.conv1d_single_group(kernel, &params)
         } else {
+            #[cfg(feature = "cuda")]
+            if let Some(y) = crate::cuda_backend::fused::depthwise(self, kernel, &params)? {
+                return Ok(y);
+            }
+            #[cfg(feature = "metal")]
+            if let Some(y) = crate::metal_backend::fused::depthwise(self, kernel, &params)? {
+                return Ok(y);
+            }
+            #[cfg(feature = "vulkan")]
+            if let Some(y) = crate::vulkan_backend::conv1d::grouped(
+                self,
+                kernel,
+                crate::vulkan_backend::conv1d::Conv::Forward(&params),
+            )? {
+                return Ok(y);
+            }
             let blocks = self.chunk(groups, 1)?;
             let kernel = kernel.chunk(groups, 0)?;
             let blocks = blocks
@@ -259,6 +275,14 @@ impl Tensor {
         if groups == 1 {
             self.conv_transpose1d_single_group(kernel, &params)
         } else {
+            #[cfg(feature = "vulkan")]
+            if let Some(y) = crate::vulkan_backend::conv1d::grouped(
+                self,
+                kernel,
+                crate::vulkan_backend::conv1d::Conv::Transposed(&params),
+            )? {
+                return Ok(y);
+            }
             let blocks = self.chunk(groups, 1)?;
             let kernel = kernel.chunk(groups, 0)?;
             let blocks = blocks

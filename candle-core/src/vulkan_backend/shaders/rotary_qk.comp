@@ -1,0 +1,42 @@
+#version 450
+// Read transposed projections directly. Support either [cos, sin] or
+// the legacy pair of [cos, cos] and [-sin, sin] tables.
+layout(local_size_x=128) in;
+layout(set=0,binding=0) readonly buffer Q { uint queries[]; };
+layout(set=0,binding=1) readonly buffer K { uint keys[]; };
+layout(set=0,binding=2) readonly buffer C { vec2 cosines[]; };
+layout(set=0,binding=3) readonly buffer S { vec2 sines[]; };
+layout(set=0,binding=4) buffer Y { uint y[]; };
+layout(push_constant,std430) uniform PC {
+    uint pairs; uint t; uint h; uint hk; uint q0; uint k0; uint c0; uint s0;
+} pc;
+void main() {
+    for (uint i=gl_GlobalInvocationID.x; i<pc.pairs; i+=gl_NumWorkGroups.x*128u) {
+        uint row=i/32u;
+        uint j=i%32u;
+        uint token=row%pc.t;
+        uint head=(row/pc.t)%(pc.h+pc.hk);
+        uint bt=row/(pc.t*(pc.h+pc.hk))*pc.t+token;
+        vec2 a,b;
+        if (head<pc.h) {
+            uint p=pc.q0+(bt*pc.h+head)*64u+j;
+            a=unpackHalf2x16(queries[p]);
+            b=unpackHalf2x16(queries[p+32u]);
+        } else {
+            uint p=pc.k0+(bt*pc.hk+head-pc.h)*64u+j;
+            a=unpackHalf2x16(keys[p]);
+            b=unpackHalf2x16(keys[p+32u]);
+        }
+        uint table=token*64u+j;
+        uint out0=row*64u+j;
+#ifdef PACKED_TABLE
+        vec2 c=cosines[pc.c0+table];
+        vec2 s=sines[pc.s0+table+32u];
+        y[out0]=packHalf2x16(a*c-b*s);
+        y[out0+32u]=packHalf2x16(b*c+a*s);
+#else
+        y[out0]=packHalf2x16(a*cosines[pc.c0+table]+b*sines[pc.s0+table]);
+        y[out0+32u]=packHalf2x16(b*cosines[pc.c0+table+32u]+a*sines[pc.s0+table+32u]);
+#endif
+    }
+}

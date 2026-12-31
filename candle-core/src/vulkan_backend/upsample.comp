@@ -1,0 +1,28 @@
+#version 450
+// Non-transposed F16 [4,K] x [K,N]. Each lane loads adjacent output
+// channels instead of striding through K at intervals of N halves.
+layout(local_size_x=64) in;
+layout(set=0,binding=0) readonly buffer X { uvec2 x[]; };
+layout(set=0,binding=1) readonly buffer W { uvec2 w[]; };
+layout(set=0,binding=2) buffer Y { uvec2 y[]; };
+layout(push_constant,std430) uniform PC { uint n; uint k; uint x0; uint w0; } pc;
+vec4 unpack4(uvec2 q){ return vec4(unpackHalf2x16(q.x),unpackHalf2x16(q.y)); }
+uvec2 pack4(vec4 a){ return uvec2(packHalf2x16(a.xy),packHalf2x16(a.zw)); }
+void main(){
+    uint col=gl_GlobalInvocationID.x;
+    vec4 a=vec4(0.),b=vec4(0.),c=vec4(0.),d=vec4(0.);
+    for(uint j=0u;j<pc.k;j++){
+        vec4 u=unpack4(x[pc.x0+j]);
+        vec4 v=unpack4(x[pc.x0+j+pc.k]);
+        vec4 r=unpack4(x[pc.x0+j+2u*pc.k]);
+        vec4 s=unpack4(x[pc.x0+j+3u*pc.k]);
+        for(uint i=0u;i<4u;++i){
+            vec4 wv=unpack4(w[pc.w0+(j*4u+i)*pc.n+col]);
+            a+=wv*u[i]; b+=wv*v[i]; c+=wv*r[i]; d+=wv*s[i];
+        }
+    }
+    y[col]=pack4(a);
+    y[col+pc.n]=pack4(b);
+    y[col+2u*pc.n]=pack4(c);
+    y[col+3u*pc.n]=pack4(d);
+}

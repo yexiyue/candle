@@ -6,7 +6,8 @@ description.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-license.workspace = true
+# This fork includes Apache-2.0 Vulkan sources. See NOTICE.
+license = "Apache-2.0"
 readme = "README.md"
 
 [dependencies]
@@ -32,6 +33,7 @@ rand_distr = { workspace = true }
 criterion = { workspace = true }
 
 [features]
+vulkan = ["candle/vulkan"]
 default = []
 accelerate = ["dep:accelerate-src", "candle/accelerate"]
 cuda = ["candle/cuda"]

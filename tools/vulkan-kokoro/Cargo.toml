@@ -1,0 +1,17 @@
+[package]
+name = "vulkan-kokoro"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Isolated so normal Candle builds never need a TaleChime checkout.
+[workspace]
+
+[dependencies]
+talechime-kokoro = { path = "../../../talechime/crates/kokoro" }
+candle-core = { path = "../../candle-core", features = ["vulkan"] }
+candle-nn = { path = "../../candle-nn", features = ["vulkan"] }
+
+[patch.crates-io]
+candle-core = { path = "../../candle-core" }
+candle-nn = { path = "../../candle-nn" }
