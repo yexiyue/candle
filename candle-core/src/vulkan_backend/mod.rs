@@ -21,6 +21,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub(crate) mod conv1d;
+mod coop;
 pub(crate) mod qgpu;
 pub mod shaders;
 pub use shaders::VulkanRopeKind;
@@ -54,7 +55,6 @@ pub(crate) struct Limits {
 }
 
 struct VulkanInstance {
-    #[allow(dead_code)]
     entry: ash::Entry,
     instance: ash::Instance,
 }
@@ -70,6 +70,7 @@ impl Drop for VulkanInstance {
 
 /// One Vulkan logical device with its queue, kernel cache and allocator state.
 pub(crate) struct VulkanContext {
+    cooperative: bool,
     shared: Arc<VulkanInstance>,
     physical: vk::PhysicalDevice,
     device: ash::Device,
@@ -98,6 +99,8 @@ pub(crate) struct VulkanContext {
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// HOST_VISIBLE | HOST_COHERENT memory types, best first.
     memory_types: Vec<u32>,
+    /// Coherent mapped VRAM on a large heap, excluding small PCIe apertures.
+    mapped_local_types: u32,
     memory_budget_ext: bool,
     allocated_bytes: AtomicUsize,
     live_allocations: AtomicUsize,
@@ -141,13 +144,14 @@ pub(crate) struct PooledBuffer {
     mapped: *mut u8,
     alloc_size: usize,
     bucket: usize,
+    prefer_local: bool,
     /// Slot index when the buffer lives in a slab allocation.
     slot: Option<u32>,
 }
 
 #[derive(Default)]
 pub(crate) struct Pool {
-    free: HashMap<usize, Vec<PooledBuffer>>,
+    free: HashMap<(usize, bool), Vec<PooledBuffer>>,
     bytes: usize,
 }
 
@@ -250,7 +254,10 @@ impl VulkanContext {
             if let Ok(mut pool) = self.pool.lock() {
                 if pool.bytes + b.alloc_size <= self.pool_limit {
                     pool.bytes += b.alloc_size;
-                    pool.free.entry(b.bucket).or_default().push(b);
+                    pool.free
+                        .entry((b.bucket, b.prefer_local))
+                        .or_default()
+                        .push(b);
                     return;
                 }
             }
@@ -680,10 +687,37 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
     if portability_subset_ext {
         ext_names.push(ash::khr::portability_subset::NAME.as_ptr());
     }
-    let device_create_info = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queue_create_infos)
-        .enabled_extension_names(&ext_names);
-    let device = match unsafe { instance.create_device(physical, &device_create_info, None) } {
+    let mut cooperative = props.vendor_id == 0x10de
+        && props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+        && props.api_version >= vk::API_VERSION_1_2
+        && has_device_ext(ash::khr::cooperative_matrix::NAME)
+        && std::env::var_os("CANDLE_VULKAN_COOP").is_none_or(|v| v != "0")
+        && coop::supported(&shared, physical);
+    let create = |enable: bool| {
+        let mut names = ext_names.clone();
+        let mut matrix =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut half =
+            vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+        let mut core = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(true)
+            .vulkan_memory_model(true);
+        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_create_infos);
+        if enable {
+            names.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            info = info
+                .push_next(&mut matrix)
+                .push_next(&mut half)
+                .push_next(&mut core);
+        }
+        unsafe { instance.create_device(physical, &info.enabled_extension_names(&names), None) }
+    };
+    let mut result = create(cooperative);
+    if cooperative && result.is_err() {
+        cooperative = false;
+        result = create(false);
+    }
+    let device = match result {
         Ok(d) => d,
         Err(e) => {
             return Err(Error::Msg(format!(
@@ -767,6 +801,7 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
 
     use rand::SeedableRng;
     Ok(VulkanContext {
+        cooperative,
         shared,
         physical,
         device,
@@ -781,6 +816,18 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
         pipeline_cache,
         pipeline_cache_path,
         memory_properties,
+        mapped_local_types: memory_types.iter().fold(0, |mask, &i| {
+            let ty = memory_properties.memory_types[i as usize];
+            if ty
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                && memory_properties.memory_heaps[ty.heap_index as usize].size >= 512 << 20
+            {
+                mask | (1 << i)
+            } else {
+                mask
+            }
+        }),
         memory_types,
         memory_budget_ext,
         allocated_bytes: AtomicUsize::new(0),
@@ -930,9 +977,10 @@ impl VulkanDevice {
         Ok(())
     }
 
-    /// Whether the GPU kernels are in use (see [`shaders::native_enabled`]).
+    /// Whether native fused operations (including SDPA) are enabled. Ordinary
+    /// elementwise operations use the separate [`shaders::native_enabled`] policy.
     pub fn native_kernels_enabled(&self) -> bool {
-        shaders::native_enabled(self)
+        shaders::native_policy(self, true)
     }
 
     pub(crate) fn device(&self) -> &ash::Device {
@@ -967,22 +1015,47 @@ impl VulkanDevice {
 
     /// Allocates a mapped host visible buffer of `numel` elements of `dtype`.
     pub(crate) fn alloc_buffer(&self, numel: usize, dtype: DType) -> Result<VulkanStorage> {
-        self.allocate(numel, dtype, false)
+        self.allocate(numel, dtype, false, false)
     }
 
     /// Fully overwritten by a compute dispatch. Never use this for mapped host
     /// writes: the previous user may still be in the current command buffer.
     pub(crate) fn alloc_kernel_output(&self, numel: usize, dtype: DType) -> Result<VulkanStorage> {
-        self.allocate(numel, dtype, true)
+        self.allocate(numel, dtype, true, false)
     }
 
-    fn allocate(&self, numel: usize, dtype: DType, gpu_only: bool) -> Result<VulkanStorage> {
+    fn alloc_projection(&self, count: usize) -> Result<VulkanStorage> {
+        static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let preference =
+            OVERRIDE.get_or_init(
+                || match std::env::var("CANDLE_VULKAN_RESIDENT").as_deref() {
+                    Ok("0") => Some(false),
+                    Ok("1") => Some(true),
+                    _ => None,
+                },
+            );
+        let resident = count <= 8 << 20
+            && preference
+                .unwrap_or_else(|| self.ctx().gpu.quant_weights.load(Ordering::Relaxed) == 0);
+        self.allocate(count, DType::F16, true, resident)
+    }
+
+    fn allocate(
+        &self,
+        numel: usize,
+        dtype: DType,
+        gpu_only: bool,
+        resident: bool,
+    ) -> Result<VulkanStorage> {
         let bytes = numel
             .checked_mul(elem_size(dtype))
             .ok_or_else(|| Error::Msg("vulkan: overflow in storage size".into()))?;
         let ctx = &self.inner;
         ctx.check_batch_error()?;
         let backing = bucket_size(bytes);
+        // Keep mapped VRAM in its own pool. CPU uploads must never borrow
+        // these uncached buffers, even when they share a size class.
+        let prefer_local = resident && ctx.mapped_local_types != 0 && !ctx.use_slabs();
         // Dead storage can be rebound for a later full GPU write. The existing
         // compute/transfer barrier orders that write after all earlier accesses.
         // If a batch boundary intervenes, flush_locked waits for its fence.
@@ -991,7 +1064,9 @@ impl VulkanDevice {
             && ctx.has_pending_gpu_work.load(Ordering::Acquire)
         {
             ctx.deferred_returns.lock().ok().and_then(|mut pending| {
-                let pos = pending.iter().rposition(|(_, b)| b.bucket == backing)?;
+                let pos = pending
+                    .iter()
+                    .rposition(|(_, b)| b.bucket == backing && b.prefer_local == prefer_local)?;
                 Some(pending.swap_remove(pos).1)
             })
         } else {
@@ -1000,7 +1075,10 @@ impl VulkanDevice {
         let reused = scratch.or_else(|| {
             if backing <= POOL_MAX_BUFFER {
                 ctx.pool.lock().ok().and_then(|mut pool| {
-                    let b = pool.free.get_mut(&backing).and_then(|v| v.pop())?;
+                    let b = pool
+                        .free
+                        .get_mut(&(backing, prefer_local))
+                        .and_then(|v| v.pop())?;
                     pool.bytes -= b.alloc_size;
                     Some(b)
                 })
@@ -1016,6 +1094,7 @@ impl VulkanDevice {
                 capacity_bytes: bytes,
                 alloc_size: b.alloc_size,
                 bucket: backing,
+                prefer_local,
                 slot: b.slot,
                 dtype,
                 numel,
@@ -1031,7 +1110,7 @@ impl VulkanDevice {
                 return Ok(s);
             }
         }
-        match self.alloc_dedicated(backing, bytes, numel, dtype) {
+        match self.alloc_dedicated(backing, bytes, numel, dtype, prefer_local) {
             Ok(s) => Ok(s),
             Err(first) => {
                 // Out of memory or out of allocation handles: flush pending GPU work so
@@ -1039,7 +1118,7 @@ impl VulkanDevice {
                 // and try again, then fall back to a slot of an existing slab.
                 shaders::flush(self)?;
                 ctx.trim_pool();
-                match self.alloc_dedicated(backing, bytes, numel, dtype) {
+                match self.alloc_dedicated(backing, bytes, numel, dtype, prefer_local) {
                     Ok(s) => Ok(s),
                     Err(_) if slab_ok => self
                         .alloc_slab(backing, bytes, numel, dtype)
@@ -1098,12 +1177,20 @@ impl VulkanDevice {
         bytes: usize,
         numel: usize,
         dtype: DType,
+        prefer_local: bool,
     ) -> Result<VulkanStorage> {
         let ctx = &self.inner;
         let buffer = self.create_raw_buffer(backing)?;
         let req = unsafe { ctx.device.get_buffer_memory_requirements(buffer) };
-        let memory = match self.allocate_host_memory(req.size, req.memory_type_bits) {
-            Ok((m, _)) => m,
+        let allocate = || self.allocate_host_memory(req.size, req.memory_type_bits);
+        let allocation = if prefer_local {
+            self.allocate_host_memory(req.size, req.memory_type_bits & ctx.mapped_local_types)
+                .or_else(|_| allocate())
+        } else {
+            allocate()
+        };
+        let (memory, memory_type) = match allocation {
+            Ok(pair) => pair,
             Err(last_err) => {
                 unsafe { ctx.device.destroy_buffer(buffer, None) };
                 return Err(Error::Msg(format!(
@@ -1145,6 +1232,7 @@ impl VulkanDevice {
             capacity_bytes: bytes,
             alloc_size: req.size as usize,
             bucket: backing,
+            prefer_local: prefer_local && ctx.mapped_local_types & (1 << memory_type) != 0,
             slot: None,
             dtype,
             numel,
@@ -1265,6 +1353,7 @@ impl VulkanDevice {
             capacity_bytes: bytes,
             alloc_size,
             bucket: backing,
+            prefer_local: false,
             slot: Some(slot),
             dtype,
             numel,
@@ -1353,6 +1442,7 @@ pub struct VulkanStorage {
     pub(crate) capacity_bytes: usize,
     alloc_size: usize,
     bucket: usize,
+    prefer_local: bool,
     slot: Option<u32>,
     pub(crate) dtype: DType,
     pub(crate) numel: usize,
@@ -1387,6 +1477,7 @@ impl Drop for VulkanStorage {
             mapped: self.mapped,
             alloc_size: self.alloc_size,
             bucket: self.bucket,
+            prefer_local: self.prefer_local,
             slot: self.slot,
         };
         if ctx.has_pending_gpu_work.load(Ordering::Acquire) {

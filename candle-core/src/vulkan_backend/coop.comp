@@ -1,0 +1,43 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#pragma use_vulkan_memory_model
+
+// One subgroup computes 16 rows by 32 columns of X * W^T.
+// The last X tile is padded by the caller. Only store valid rows.
+layout(local_size_x=32) in;
+layout(set=0,binding=0,std430) readonly buffer X { float16_t x[]; };
+layout(set=0,binding=1,std430) readonly buffer W { float16_t w[]; };
+layout(set=0,binding=2,std430) writeonly buffer Y { float16_t y[]; };
+layout(push_constant,std430) uniform PC { uint m; uint n; uint k; uint w0; } pc;
+shared float16_t tail[512];
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+#define HALF coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+void main() {
+    uint r = gl_WorkGroupID.y * 16;
+    uint c = gl_WorkGroupID.x * 32;
+    ACC s0 = ACC(0.0);
+    ACC s1 = ACC(0.0);
+    for (uint j = 0; j < pc.k; j += 16) {
+        coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> a;
+        coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> b0, b1;
+        coopMatLoad(a, x, r*pc.k+j, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, w, pc.w0+c*pc.k+j, pc.k, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, w, pc.w0+(c+16)*pc.k+j, pc.k, gl_CooperativeMatrixLayoutColumnMajor);
+        s0 = coopMatMulAdd(a,b0,s0);
+        s1 = coopMatMulAdd(a,b1,s1);
+    }
+    if (r+16 <= pc.m) {
+        coopMatStore(HALF(s0), y, r*pc.n+c, pc.n, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(HALF(s1), y, r*pc.n+c+16, pc.n, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+        coopMatStore(HALF(s0), tail, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(HALF(s1), tail, 16, 32, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        uint lane = gl_LocalInvocationID.x;
+        for (uint i = 0; i < pc.m-r; ++i)
+            y[(r+i)*pc.n+c+lane] = tail[i*32+lane];
+    }
+}

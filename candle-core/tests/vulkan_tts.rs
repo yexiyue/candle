@@ -570,6 +570,10 @@ fn packed_speech_products_reuse_offset_weights() -> Result<()> {
         (DType::F16, 4, 512, 256),
         (DType::F16, 22, 512, 256),
         (DType::F16, 65, 512, 260),
+        // Cooperative projection, including an incomplete last subgroup tile.
+        (DType::F16, 22, 512, 2048),
+        (DType::F16, 33, 512, 256),
+        (DType::F16, 64, 512, 256),
         (DType::BF16, 1, 512, 256),
         (DType::BF16, 4, 512, 256),
     ] {

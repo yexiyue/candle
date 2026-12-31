@@ -174,8 +174,15 @@ pub(super) fn conv_enabled(dev: &VulkanDevice) -> bool {
     }
 }
 
-/// Whether GPU kernels are used on `dev`.
+/// Whether generic GPU kernels are preferred on this device.
 pub fn native_enabled(dev: &VulkanDevice) -> bool {
+    native_policy(dev, false)
+}
+
+// Keep attention and paired rotary embedding on the GPU for cooperative
+// projections. Mixed quantized/half pipelines also benefit from continuing
+// ordinary operations on device instead of reading their inputs back.
+pub(super) fn native_policy(dev: &VulkanDevice, fused: bool) -> bool {
     if exec_mode() != ExecMode::Auto {
         return false;
     }
@@ -189,7 +196,11 @@ pub fn native_enabled(dev: &VulkanDevice) -> bool {
     }
     match env_native() {
         Some(v) => v,
-        None => dev.ctx().default_native,
+        None => {
+            dev.ctx().default_native
+                || (dev.ctx().cooperative
+                    && (fused || dev.ctx().gpu.quant_weights.load(Ordering::Relaxed) != 0))
+        }
     }
 }
 
@@ -598,6 +609,27 @@ impl Kernel {
             push_size,
         })
     }
+}
+
+// Naga does not parse the cooperative matrix extension. Embed the module
+// generated from coop.comp so normal builds do not require a Vulkan SDK.
+pub(super) fn cooperative_kernel(dev: &VulkanDevice) -> Result<Arc<Kernel>> {
+    let mut cache = dev
+        .ctx()
+        .kernels
+        .lock()
+        .map_err(|_| Error::Msg("vulkan: kernel cache poisoned".into()))?;
+    const KEY: &str = "coop_f16";
+    if let Some(k) = cache.get(KEY) {
+        return Ok(k.clone());
+    }
+    let words = include_bytes!("coop.spv")
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect::<Vec<_>>();
+    let kernel = Arc::new(Kernel::new(dev, &words, 3, 16)?);
+    cache.insert(KEY.to_owned(), kernel.clone());
+    Ok(kernel)
 }
 
 /// Returns the cached kernel `key`, compiling `source()` on first use.

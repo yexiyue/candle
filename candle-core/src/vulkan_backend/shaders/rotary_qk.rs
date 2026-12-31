@@ -69,7 +69,7 @@ fn rotate(
         return Ok(None);
     };
     if exec_mode() != ExecMode::Auto
-        || !native_enabled(dev)
+        || !dev.native_kernels_enabled()
         || dev.limits().max_storage_bindings < 5
         || dev.limits().max_invocations < 128
         || n > limit / 2

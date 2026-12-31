@@ -77,6 +77,9 @@ pub(crate) struct GpuState {
     pub(crate) local_bytes: AtomicUsize,
     pub(crate) shared_bytes: AtomicUsize,
     pub(crate) buffers: AtomicUsize,
+    // Placement hint only. Quantized speech models interleave CPU attention
+    // fallbacks with GPU projections; uncached mapped VRAM is costly there.
+    pub(super) quant_weights: AtomicUsize,
     scratch: Mutex<Option<RawBuf>>,
     retired: Mutex<Vec<RawBuf>>,
 }
@@ -1971,6 +1974,17 @@ pub(crate) struct GpuQuant {
     aux_off: usize,
 }
 
+impl Drop for GpuQuant {
+    fn drop(&mut self) {
+        self.buf
+            .dev
+            .ctx()
+            .gpu
+            .quant_weights
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl std::fmt::Debug for GpuQuant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuQuant")
@@ -2053,6 +2067,7 @@ impl GpuQuant {
             write(dev, &buf, aux_off + b0 * aux_pb, &aux_chunk[..cnt * aux_pb])?;
             b0 += cnt;
         }
+        dev.ctx().gpu.quant_weights.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             buf,
             fmt,
@@ -3244,6 +3259,74 @@ fn packed_product(
     shaders::run_ops_with_flops(dev, &[op], flops)
 }
 
+/// Keep both operands local throughout the K loop. Pad the last tile
+/// with duplicate rows, which are discarded by the store predicate.
+fn cooperative_product(
+    lhs: &VulkanStorage,
+    rhs: &VulkanStorage,
+    x0: usize,
+    w0: usize,
+    (m, n, k): (usize, usize, usize),
+) -> Result<Option<VulkanStorage>> {
+    let dev = &lhs.device;
+    let bytes = m.next_multiple_of(16) * k * 2;
+    // Short, narrow products do not amortize staging the input.
+    if !dev.ctx().cooperative
+        || m < 16
+        || (m <= 32 && n <= 1024)
+        || !n.is_multiple_of(32)
+        || !k.is_multiple_of(16)
+        || !w0.is_multiple_of(8)
+        || bytes > scratch_cap()
+        || bytes as u64 > dev.limits().max_storage_buffer_range
+        || n / 32 > dev.limits().max_workgroup_count[0] as usize
+        || m.div_ceil(16) > dev.limits().max_workgroup_count[1] as usize
+    {
+        return Ok(None);
+    }
+    let Ok(kernel) = shaders::cooperative_kernel(dev) else {
+        return Ok(None);
+    };
+    let out = dev.alloc_projection(m * n)?;
+    let mut binds = packed_bindings(dev, [lhs, rhs, &out])?;
+    let Ok(slot) = scratch(dev, bytes) else {
+        return Ok(None);
+    };
+    let size = m * k * 2;
+    let mut ops = Vec::with_capacity(4);
+    let copy = |dst_off: usize, len: usize| Op::Copy {
+        src: lhs.buffer,
+        src_off: (x0 * 2) as u64,
+        dst: slot.buffer(),
+        dst_off: dst_off as u64,
+        size: len as u64,
+    };
+    ops.push(copy(0, size));
+    if size < bytes {
+        ops.push(copy(size, bytes - size));
+    }
+    binds[0] = Bind {
+        buffer: slot.buffer(),
+        offset: 0,
+        range: bytes as u64,
+    };
+    ops.push(Op::Barrier);
+    ops.push(Op::Dispatch {
+        kernel: &kernel,
+        binds,
+        push: push(&[m, n, k, w0]).into(),
+        groups: [(n / 32) as u32, m.div_ceil(16) as u32, 1],
+    });
+    shaders::run_ops_with_flops(dev, &ops, (2 * m * n * k) as u64)?;
+    static TRACE: std::sync::Once = std::sync::Once::new();
+    TRACE.call_once(|| {
+        if std::env::var_os("CANDLE_VULKAN_COOP_TRACE").is_some() {
+            eprintln!("coop f16 m={m} n={n} k={k} local_pool={}", out.prefer_local)
+        }
+    });
+    Ok(Some(out))
+}
+
 pub(crate) fn dense_matmul(
     lhs: &VulkanStorage,
     rhs: &VulkanStorage,
@@ -3426,6 +3509,13 @@ pub(crate) fn dense_matmul(
         && rhs.capacity_bytes as u64 <= dev.limits().max_storage_buffer_range
         && (big_m * n * 2) as u64 <= dev.limits().max_storage_buffer_range
     {
+        if packed_discrete {
+            if let Some(out) =
+                cooperative_product(lhs, rhs, lhs_l.start_offset(), w_off, (big_m, n, k))?
+            {
+                return Ok(Some(out));
+            }
+        }
         if tiled {
             let pipeline = shaders::kernel(dev, "tiled_gemm_f16", 3, 20, || {
                 include_str!("tiled_gemm.comp").to_owned()

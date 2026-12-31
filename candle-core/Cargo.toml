@@ -78,3 +78,7 @@ required-features = ["cuda"]
 [[example]]
 name = "cutile"
 required-features = ["cutile"]
+
+[[example]]
+name = "vulkan_projection"
+required-features = ["vulkan"]
