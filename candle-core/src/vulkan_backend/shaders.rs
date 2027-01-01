@@ -32,10 +32,10 @@ use crate::op::{CmpOp, ReduceOp};
 use crate::{DType, Error, Layout, Result};
 use ash::vk;
 pub(crate) use half::packed_source;
-pub use half::try_snake;
+pub use half::{try_residual_norm, try_snake};
 pub(crate) use indexing::index_select;
 pub use indexing::try_top1;
-pub use sampling::{try_masked_sign_scale, try_sum_tensors};
+pub use sampling::{try_masked_sign_scale, try_sample50, try_sum_tensors};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -705,6 +705,8 @@ pub(crate) fn kernel(
 pub(crate) struct ExecState {
     replay: replay::Cache,
     graph: Option<graph::Trace>,
+    capture: Option<std::thread::ThreadId>,
+    replay_frame: bool,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     desc_pool: vk::DescriptorPool,
@@ -792,6 +794,8 @@ impl ExecState {
             active_epoch: 0,
             replay: Default::default(),
             graph: graph::Trace::enabled(),
+            capture: None,
+            replay_frame: false,
             pending_buffers: Default::default(),
         })
     }
@@ -806,7 +810,9 @@ impl ExecState {
     }
 }
 
+mod frame;
 mod graph;
+pub use frame::{capture_frame, Frame};
 mod replay;
 
 fn emit_gpu_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
@@ -840,7 +846,7 @@ fn prepare(dev: &VulkanDevice, exec: &mut ExecState, reusable: bool) -> Result<(
             .map_err(|e| vk_err(dev, "reset_command_buffer", e))?;
         // The preceding fence has signalled and the primary was reset.
         // Reserve one complete batch even if its layout mix changes.
-        if exec.allocated > MAX_SETS {
+        if exec.allocated > MAX_SETS || (exec.capture.is_some() && exec.allocated > 0) {
             d.reset_descriptor_pool(exec.desc_pool, vk::DescriptorPoolResetFlags::empty())
                 .map_err(|e| vk_err(dev, "reset_descriptor_pool", e))?;
             for sets in &mut exec.sets {
@@ -866,7 +872,7 @@ fn begin_batch_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<()> {
     let ctx = dev.ctx();
     ctx.check_batch_error()?;
     if exec.graph.is_none() {
-        prepare(dev, exec, false)?;
+        prepare(dev, exec, exec.capture.is_some())?;
     }
     let epoch = ctx.batch_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     exec.recording = true;
@@ -892,13 +898,16 @@ fn flush_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<Vec<super::P
     let all_writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
     let all_stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
     // The exec mutex remains held through the fence wait.
+    exec.capture = None;
     exec.pending_buffers.clear();
     exec.recording = false;
     exec.recorded_dispatches = 0;
     exec.recorded_flops = 0;
 
     let res: Result<()> = (|| unsafe {
-        let hit = if let Some(trace) = &mut exec.graph {
+        let hit = if exec.replay_frame {
+            true
+        } else if let Some(trace) = &mut exec.graph {
             trace.finish(ctx.gpu.raw_epoch.load(Ordering::Acquire))
         } else {
             false
@@ -1266,12 +1275,24 @@ fn record_ops(dev: &VulkanDevice, ops: &[Op<'_>], force_flush: bool, est_flops: 
             .exec
             .lock()
             .map_err(|_| Error::Msg("vulkan: exec state poisoned".into()))?;
+        if exec
+            .capture
+            .is_some_and(|id| id != std::thread::current().id())
+        {
+            exec.capture = None;
+        }
         let budget = adaptive_batch_flops(dev);
         let flops_overflow = exec.recording
             && exec.recorded_flops > 0
             && exec.recorded_flops.saturating_add(est_flops) > budget;
         if exec.recording
-            && (exec.recorded_dispatches.saturating_add(dispatches) > MAX_SETS || flops_overflow)
+            && (exec.recorded_dispatches.saturating_add(dispatches)
+                > if exec.capture.is_some() {
+                    MAX_SETS * 2
+                } else {
+                    MAX_SETS
+                }
+                || (flops_overflow && exec.capture.is_none()))
         {
             completed.1.extend(flush_locked(dev, &mut exec)?);
         }

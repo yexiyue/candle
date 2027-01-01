@@ -79,6 +79,7 @@ pub(crate) struct VulkanContext {
     physical: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
+    queue_family: u32,
     /// Command pool / buffer / descriptor pool / fence used for every
     /// dispatch. Host access to a `VkQueue` is externally synchronized, so the
     /// mutex also serializes every batch record + submit + wait.
@@ -825,6 +826,7 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
         physical,
         device,
         queue,
+        queue_family,
         exec: Mutex::new(exec),
         has_pending_gpu_work: AtomicBool::new(false),
         batch_epoch: AtomicU64::new(0),

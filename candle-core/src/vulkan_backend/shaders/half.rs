@@ -99,6 +99,16 @@ pub(super) fn map(
 }
 
 fn norm_source(lanes: usize) -> String {
+    norm_variant(lanes, false)
+}
+fn norm_variant(lanes: usize, residual: bool) -> String {
+    let (extra, load, save) = if residual {
+        ("layout(set=0,binding=3) readonly buffer R {uint r[];}; layout(set=0,binding=4) buffer S {uint s[];};",
+         "unpackHalf2x16(packHalf2x16(unpackHalf2x16(x[pc.off+base+c])+unpackHalf2x16(r[base+c])))",
+         "s[base+c]=packHalf2x16(v);")
+    } else {
+        ("", "unpackHalf2x16(x[pc.off + base + c])", "")
+    };
     // Narrow heads need fewer lanes. Drop only zero-padded reduction stages.
     let reduce = row_reduce(lanes);
     format!(
@@ -108,6 +118,7 @@ layout(set=0,binding=0) readonly buffer X {{ uint x[]; }};
 layout(set=0,binding=1) readonly buffer W {{ uint w[]; }};
 layout(set=0,binding=2) buffer Y {{ uint y[]; }};
 layout(push_constant, std430) uniform PC {{ uint rows; uint pairs; uint off; uint off_w; float eps; }} pc;
+{extra}
 {reduce}
 void main() {{
     uint t = gl_LocalInvocationID.x;
@@ -117,12 +128,13 @@ void main() {{
         uint base = row * pc.pairs;
         float sum = 0.0;
         for (uint c=t; c<pc.pairs; c+={lanes}u) {{
-            vec2 v = unpackHalf2x16(x[pc.off + base + c]);
+            vec2 v = {load};
             sum += dot(v,v);
         }}
         float rms = sqrt(row_sum(sum) / float(2u*pc.pairs) + pc.eps);
         for (uint c=t; c<pc.pairs; c+={lanes}u) {{
-            vec2 v = unpackHalf2x16(x[pc.off + base + c]);
+            vec2 v = {load};
+            {save}
             vec2 weight = unpackHalf2x16(w[pc.off_w + c]);
             y[base + c] = packHalf2x16(v / rms * weight);
         }}
@@ -286,6 +298,7 @@ mod tests {
     use super::*;
     #[test]
     fn speech_kernels_compile_to_spirv() {
+        assert!(!glsl_to_spirv(&norm_variant(256, true)).unwrap().is_empty());
         for src in [
             norm_source(64),
             norm_source(256),
@@ -300,4 +313,70 @@ mod tests {
             assert!(!glsl_to_spirv(&src).unwrap().is_empty());
         }
     }
+}
+
+/// Fuse a half-precision residual addition and the following RMS normalization.
+/// Return both outputs, preserving the intermediate half rounding boundary.
+pub fn try_residual_norm(
+    x: &crate::Tensor,
+    r: &crate::Tensor,
+    w: &crate::Tensor,
+    eps: f32,
+) -> Result<Option<(crate::Tensor, crate::Tensor)>> {
+    use crate::Storage;
+    let cols = x.dims().last().copied().unwrap_or(0);
+    if cols == 0
+        || !cols.is_multiple_of(2)
+        || x.shape() != r.shape()
+        || w.dims() != [cols]
+        || [x, r, w].iter().any(|v| {
+            v.track_op()
+                || v.dtype() != DType::F16
+                || !v.is_contiguous()
+                || v.layout().start_offset() != 0
+                || !v.device().same_device(x.device())
+        })
+    {
+        return Ok(None);
+    }
+    let (a, b, d) = (x.storage(), r.storage(), w.storage());
+    let (Storage::Vulkan(xs), Storage::Vulkan(rs), Storage::Vulkan(ws)) = (&*a, &*b, &*d) else {
+        return Ok(None);
+    };
+    let dev = &xs.device;
+    let n = x.elem_count();
+    if n == 0
+        || !dev.ctx().cooperative
+        || dev.max_storage_bindings() < 5
+        || !ready_size(xs, n)
+        || !fits_u32(n)
+        || [xs, rs, ws]
+            .iter()
+            .any(|s| s.capacity_bytes as u64 > dev.limits().max_storage_buffer_range)
+    {
+        return Ok(None);
+    }
+    attempt("residual_norm", || {
+        let k = kernel(dev, "residual_norm_fp16", 5, 20, || norm_variant(256, true))?;
+        let sum = dev.alloc_kernel_output(n, DType::F16)?;
+        let y = dev.alloc_kernel_output(n, DType::F16)?;
+        let rows = n / cols;
+        let push = Push::new().u(rows).u(cols / 2).u(0).u(0).f(eps);
+        run(
+            dev,
+            &k,
+            &[xs, ws, &y, rs, &sum],
+            &push.0,
+            row_groups(dev, rows),
+        )?;
+        let tensor = |s| {
+            crate::tensor::from_storage(
+                Storage::Vulkan(s),
+                x.shape().clone(),
+                crate::op::BackpropOp::none(),
+                false,
+            )
+        };
+        Ok((tensor(sum), tensor(y)))
+    })
 }

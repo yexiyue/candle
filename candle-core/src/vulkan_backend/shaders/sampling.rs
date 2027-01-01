@@ -228,7 +228,46 @@ fn sampling_shaders_compile_to_spirv() {
             assert!(!glsl_to_spirv(&sum_source(dtype, n)).unwrap().is_empty());
         }
     }
-    for source in [MASKED_SCALE, SUM_AXIS] {
+    for source in [MASKED_SCALE, SUM_AXIS, include_str!("sample50.comp")] {
         assert!(!glsl_to_spirv(source).unwrap().is_empty());
     }
+}
+
+/// One seeded draw from a single 3072-logit row. A sentinel requests the
+/// reference policy at ambiguous rank boundaries.
+pub fn try_sample50(x: &Tensor, temp: f32, p: f32, draw: f32) -> Result<Option<Tensor>> {
+    if x.dims() != [1, 3072]
+        || x.dtype() != DType::F32
+        || x.track_op()
+        || !x.is_contiguous()
+        || x.layout().start_offset() != 0
+        || !temp.is_finite()
+        || temp < 0.01
+        || !(0.0..1.0).contains(&p)
+        || !(0.0..1.0).contains(&draw)
+    {
+        return Ok(None);
+    }
+    let xs = x.storage();
+    let Storage::Vulkan(src) = &*xs else {
+        return Ok(None);
+    };
+    let dev = &src.device;
+    if !dev.ctx().cooperative || dev.limits().max_shared_memory < 32768 || !ready(src, 3072) {
+        return Ok(None);
+    }
+    attempt("sample50", || {
+        let k = kernel(dev, "sample50", 2, 12, || {
+            include_str!("sample50.comp").into()
+        })?;
+        let out = dev.alloc_buffer(1, DType::U32)?;
+        let push = Push::new().f(temp.recip()).f(p).f(draw);
+        run(dev, &k, &[src, &out], &push.0, [1, 1, 1])?;
+        Ok(crate::tensor::from_storage(
+            Storage::Vulkan(out),
+            crate::Shape::from(1),
+            BackpropOp::none(),
+            false,
+        ))
+    })
 }
