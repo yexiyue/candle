@@ -699,7 +699,7 @@ impl VulkanDevice {
             use std::fmt::Write;
             write!(&mut order, "{mt:02x}").ok()?;
         }
-        Some(format!("vk1-{id}-{driver:032x}-{features}-native{native}-{fused}-local{}-{}-{:x}-{order}-{:x}-{:x}-{}-{}",
+        Some(format!("vk2-{id}-{driver:032x}-{features}-native{native}-{fused}-local{}-{}-{:x}-{order}-{:x}-{:x}-{}-{}",
             ctx.fast_local, ctx.device_type.as_raw(), ctx.mapped_local_types,
             ctx.pool_limit, ctx.vram_reserve, ctx.slab_mode, ctx.queue_family))
     }

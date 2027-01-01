@@ -382,3 +382,32 @@ fn large_cpu_snake_preserves_batch_channels_and_strided_views() -> Result<()> {
     )?;
     close(&op.forward(&x)?, &expected, 1e-6)
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a Vulkan device with five storage bindings"]
+fn residual_rms_preserves_half_rounding_without_matrix_extensions() -> Result<()> {
+    use candle::vulkan_backend::shaders;
+    let dev = Device::new_vulkan(0)?;
+    for (rows, cols) in [(6, 2048), (512, 128)] {
+        let tensor = |seed: usize| {
+            Tensor::from_vec(
+                (0..rows * cols)
+                    .map(|i| ((i * seed % 67) as f32 - 32.) / 37.)
+                    .collect::<Vec<_>>(),
+                (1, rows, cols),
+                &dev,
+            )?
+            .to_dtype(DType::F16)
+        };
+        let (x, y) = (tensor(13)?, tensor(7)?);
+        let w = Tensor::ones(cols, DType::F16, &dev)?;
+        let (sum, h) = shaders::try_residual_norm(&x, &y, &w, 1e-5)?.expect("fused residual");
+        let expected = (&x + &y)?;
+        let rms = candle_nn::ops::rms_norm(&expected, &w, 1e-5)?;
+        let values = |x: Tensor| x.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>();
+        assert_eq!(values(sum)?, values(expected)?);
+        assert_eq!(values(h)?, values(rms)?);
+    }
+    Ok(())
+}

@@ -344,20 +344,26 @@ pub fn try_residual_norm(
         return Ok(None);
     };
     let dev = &xs.device;
-    let n = x.elem_count();
-    if n == 0
-        || !dev.ctx().cooperative
-        || dev.max_storage_bindings() < 5
-        || !ready_size(xs, n)
-        || !fits_u32(n)
-        || [xs, rs, ws]
-            .iter()
-            .any(|s| s.capacity_bytes as u64 > dev.limits().max_storage_buffer_range)
+    use super::super::ops;
+    let Some(n) = ops::output(dev.limits(), DType::F16, x.dims()) else {
+        return Ok(None);
+    };
+    // This is a shared-memory reduction, independent of matrix extensions.
+    // Match the reduction order of the separate half RMS operation.
+    let lanes = if cols <= 128 { 64 } else { 256 };
+    let groups = row_groups(dev, n / cols);
+    if !ops::native(dev)
+        || !ops::supports(dev.limits(), groups, lanes, lanes * 4, 5, 20)
+        || !ops::input(dev, xs, DType::F16, n)
+        || !ops::input(dev, rs, DType::F16, n)
+        || !ops::input(dev, ws, DType::F16, cols)
     {
         return Ok(None);
     }
     attempt("residual_norm", || {
-        let k = kernel(dev, "residual_norm_fp16", 5, 20, || norm_variant(256, true))?;
+        let k = kernel(dev, &format!("residual_norm_fp16_{lanes}"), 5, 20, || {
+            norm_variant(lanes as usize, true)
+        })?;
         let sum = dev.alloc_kernel_output(n, DType::F16)?;
         let y = dev.alloc_kernel_output(n, DType::F16)?;
         let rows = n / cols;
