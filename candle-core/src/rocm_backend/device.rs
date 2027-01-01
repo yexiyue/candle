@@ -138,6 +138,7 @@ struct DeviceInner {
     arch: Option<GpuArch>,
     gemm_backend: GemmBackend,
     failed: AtomicBool,
+    trace: bool,
     /// Persistent scratch buffers for tiled dequantization and GEMM
     /// to eliminate per-step Windows HIP `hipMallocAsync`/`hipFreeAsync` overhead.
     workspaces: Mutex<HashMap<&'static str, DeviceBuffer<u8>>>,
@@ -237,6 +238,7 @@ impl RocmDevice {
                 arch,
                 gemm_backend,
                 failed: AtomicBool::new(false),
+                trace: env_flag("CANDLE_ROCM_TRACE", false),
                 workspaces: Mutex::new(HashMap::new()),
             }),
         })
@@ -413,6 +415,14 @@ impl RocmDevice {
     }
 
     pub(crate) fn get_func(&self, module: Module, name: &str) -> Result<hipFunction_t> {
+        if self.inner.trace {
+            eprintln!(
+                "rocm adapter={} lookup={}/{}",
+                self.ordinal(),
+                module.name(),
+                name
+            );
+        }
         let m = self.module(module)?;
         m.get_function(name).w()
     }
@@ -481,6 +491,18 @@ impl RocmDevice {
     }
 
     pub(crate) fn gemm(&self, call: &GemmCall) -> Result<GemmOutcome> {
+        if self.inner.trace {
+            eprintln!(
+                "rocm adapter={} gemm={} dtype={:?} batch={} m={} n={} k={}",
+                self.ordinal(),
+                self.gemm_backend().name(),
+                call.ty,
+                call.batch,
+                call.m,
+                call.n,
+                call.k
+            );
+        }
         if self.gemm_backend() == GemmBackend::Hip {
             return self.hip_gemm(call);
         }
@@ -627,6 +649,9 @@ impl BackendDevice for RocmDevice {
         }
         let dev = Self::create(ordinal, super::probe::select(ordinal))?;
         super::probe::check(&dev)?;
+        if dev.inner.trace {
+            eprintln!("rocm ready {}", dev.cache_identity()?);
+        }
         cache.insert(ordinal, dev.clone());
         Ok(dev)
     }

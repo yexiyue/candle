@@ -35,3 +35,5 @@ cargo test -p candle-core --release --features rocm --test rocm_tts -- --ignored
 | candle-nn/src/ops.rs、rotary_emb.rs | 对应上游的 sigmoid、softmax、归一化与 RoPE 入口。融合推理走本 fork 接口 |
 
 移植基线为 [Qntology 70bb874](https://github.com/Qntology/candle-rocm-vulkan/tree/70bb8747e3404e008b69a6dad8bfa931f2778d11)，许可与归属见 [NOTICE](NOTICE)。没有直接调用 hipBLASLt 或 MIOpen，需同卡实测再决定是否引入。显式同步计数不含同步复制，传输按字节统计。随机张量生成、显式重新量化及模型控制逻辑仍可能访问主机。尚未覆盖逐算子计时、显存峰值、所有失败恢复及多卡并发压力测试。
+
+设置 `CANDLE_ROCM_TRACE=1` 可在独立诊断运行中检查适配器、内核查找和 GEMM 的路径、类型与批次形状。查找记录可能包含被拒绝的候选，实际提交数以 counters() 为准。性能测量时关闭跟踪。
