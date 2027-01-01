@@ -1,4 +1,4 @@
-//! Optional subgroup FP16 x FP16 -> FP32 matrix multiply on discrete NVIDIA.
+//! Optional subgroup FP16 x FP16 -> FP32 matrix multiply on compatible discrete GPUs.
 use super::*;
 
 pub(super) fn supported(shared: &VulkanInstance, physical: vk::PhysicalDevice) -> bool {

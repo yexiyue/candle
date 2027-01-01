@@ -692,3 +692,49 @@ fn q8_repeated_dispatch_reads_current_input_and_weights() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device and CANDLE_VULKAN_NATIVE=1"]
+fn portable_speech_reductions_and_broadcast_mask() -> candle_core::Result<()> {
+    use candle_core::{vulkan_backend::shaders, DType, Device, Tensor};
+    let gpu = Device::new_vulkan(0)?;
+    let data = (0..2 * 8 * 32 * 1024)
+        .map(|i| ((i * 17 % 53) as f32 - 26.) / 37.)
+        .collect::<Vec<f32>>();
+    for dt in [DType::BF16, DType::F16] {
+        let run = |dev: &Device| -> candle_core::Result<Vec<f32>> {
+            let x = Tensor::from_slice(&data, (2, 8, 32, 1024), &Device::Cpu)?
+                .to_dtype(dt)?
+                .to_device(dev)?;
+            let sum = x.sum(1)?;
+            let mask = Tensor::from_vec((0..65).map(|i| (i % 3) as u8).collect(), 65, dev)?
+                .narrow(0, 1, 64)?
+                .reshape((2, 32, 1))?
+                .broadcast_as((2, 32, 1024))?;
+            let other = Tensor::ones((2, 32, 1024), dt, dev)?;
+            mask.where_cond(&sum, &other)?
+                .flatten_all()?
+                .to_dtype(DType::F32)?
+                .to_vec1::<f32>()
+        };
+        let expected = run(&Device::Cpu)?;
+        let before = shaders::native_exec_count();
+        for (i, (actual, reference)) in run(&gpu)?.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, reference, "{dt:?} at {i}");
+        }
+        assert!(shaders::native_exec_count() >= before + 2);
+    }
+    let input = (0..65536)
+        .map(|i| (i % 33) as f32 * 0.5 - 8.)
+        .collect::<Vec<_>>();
+    let x = Tensor::from_slice(&input, input.len(), &gpu)?;
+    let y = shaders::try_round_even(&x)?.expect("round-even dispatch");
+    assert_eq!(
+        y.to_vec1::<f32>()?,
+        input
+            .iter()
+            .map(|x| x.round_ties_even())
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}

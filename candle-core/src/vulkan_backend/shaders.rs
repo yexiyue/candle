@@ -163,7 +163,7 @@ pub fn scoped_exec_mode(mode: ExecMode) -> ExecModeGuard {
 pub(super) fn prefer_host_conv(dev: &VulkanDevice) -> bool {
     NATIVE_OVERRIDE.load(Ordering::Relaxed) == 0
         && env_native().is_none()
-        && super::qgpu::nvidia_host_memory(dev.ctx())
+        && super::qgpu::discrete_buffers(dev.ctx())
 }
 
 pub(super) fn conv_enabled(dev: &VulkanDevice) -> bool {
@@ -198,7 +198,7 @@ pub(super) fn native_policy(dev: &VulkanDevice, fused: bool) -> bool {
         Some(v) => v,
         None => {
             dev.ctx().default_native
-                || (dev.ctx().cooperative
+                || (dev.ctx().separate_memory
                     && (fused || dev.ctx().gpu.quant_weights.load(Ordering::Relaxed) != 0))
         }
     }
@@ -1597,6 +1597,26 @@ fn run_map(
     })
 }
 
+/// Inference-only ties-to-even rounding without intermediate comparison masks.
+pub fn try_round_even(x: &crate::Tensor) -> Result<Option<crate::Tensor>> {
+    if x.track_op() || x.dtype() != DType::F32 {
+        return Ok(None);
+    }
+    let storage = x.storage();
+    let crate::Storage::Vulkan(src) = &*storage else {
+        return Ok(None);
+    };
+    let out = run_map(src, x.layout(), "round_even", "roundEven(v)", 0., 0.)?;
+    Ok(out.map(|out| {
+        crate::tensor::from_storage(
+            crate::Storage::Vulkan(out),
+            x.shape().clone(),
+            crate::op::BackpropOp::none(),
+            false,
+        )
+    }))
+}
+
 pub(crate) fn unary(
     src: &VulkanStorage,
     name: &str,
@@ -1794,15 +1814,87 @@ pub(crate) fn to_dtype(
     }
 }
 
+// One mask value per row, broadcast over the final dimension. Move whole
+// words so the two branches preserve NaNs and the original half bits.
+const SELECT_ROWS: &str = r#"#version 450
+layout(local_size_x=256) in;
+layout(set=0,binding=0) readonly buffer Mask {uint mask[];};
+layout(set=0,binding=1) readonly buffer A {uint a[];};
+layout(set=0,binding=2) readonly buffer B {uint b[];};
+layout(set=0,binding=3) buffer Y {uint y[];};
+layout(push_constant,std430) uniform PC {uint words;uint width;uint start;uint packed8;uint x0;uint x1;} pc;
+void main(){
+    for(uint i=gl_GlobalInvocationID.x;i<pc.words;i+=gl_NumWorkGroups.x*256u){
+        uint j=pc.start+i/pc.width;
+        uint flag;
+        if(pc.packed8!=0u){flag=(mask[j/4u]>>((j%4u)*8u))&255u;}
+        else{flag=mask[j];}
+        y[i]=flag!=0u?a[pc.x0+i]:b[pc.x1+i];
+    }
+}"#;
+
 pub(crate) fn where_cond(
-    _: &VulkanStorage,
-    _: &Layout,
-    _: &VulkanStorage,
-    _: &Layout,
-    _: &VulkanStorage,
-    _: &Layout,
+    mask: &VulkanStorage,
+    l: &Layout,
+    a: &VulkanStorage,
+    la: &Layout,
+    b: &VulkanStorage,
+    lb: &Layout,
 ) -> Result<Option<VulkanStorage>> {
-    Ok(None)
+    let Some((&width, outer)) = l.dims().split_last() else {
+        return Ok(None);
+    };
+    let n = l.shape().elem_count();
+    if n == 0
+        || !matches!(mask.dtype, DType::U8 | DType::U32)
+        || !matches!(a.dtype, DType::BF16 | DType::F16 | DType::F32)
+        || a.dtype != b.dtype
+        || !ready_size(a, n)
+        || la.dims() != l.dims()
+        || lb.dims() != l.dims()
+        || !la.is_contiguous()
+        || !lb.is_contiguous()
+        || l.stride().last() != Some(&0)
+        || [(mask, l), (a, la), (b, lb)]
+            .iter()
+            .any(|(s, l)| span(l) > s.numel || !fits_u32(span(l)))
+    {
+        return Ok(None);
+    }
+    let mut rows = 1usize;
+    for (&len, &stride) in outer.iter().zip(l.stride()).rev() {
+        if len > 1 && stride != rows {
+            return Ok(None);
+        }
+        rows *= len;
+    }
+    let lanes = 4 / a.dtype.size_in_bytes();
+    if [width, la.start_offset(), lb.start_offset()]
+        .iter()
+        .any(|v| !v.is_multiple_of(lanes))
+    {
+        return Ok(None);
+    }
+    let dev = &a.device;
+    attempt("select_rows", || {
+        let k = kernel(dev, "select_rows", 4, 24, || SELECT_ROWS.to_owned())?;
+        let out = dev.alloc_kernel_output(n, a.dtype)?;
+        let args = Push::new()
+            .u(n / lanes)
+            .u(width / lanes)
+            .u(l.start_offset())
+            .u(usize::from(mask.dtype == DType::U8))
+            .u(la.start_offset() / lanes)
+            .u(lb.start_offset() / lanes);
+        run(
+            dev,
+            &k,
+            &[mask, a, b, &out],
+            &args.0,
+            groups_1d(dev, n / lanes),
+        )?;
+        Ok(out)
+    })
 }
 
 pub(crate) fn const_set(
@@ -2100,6 +2192,20 @@ pub(crate) fn reduce(
     }
     let n = layout.shape().elem_count();
     let rank = layout.dims().len();
+    if let (ReduceOp::Sum, &[axis]) = (op, reduce_dims) {
+        if n > 0
+            && axis < rank
+            && matches!(src.dtype, DType::F16 | DType::BF16)
+            && (ready_size(src, n)
+                || (n >= min_elems()
+                    && fits_u32(n)
+                    && src.device.limits().max_invocations >= WG
+                    && native_policy(&src.device, true)))
+            && layout.is_contiguous()
+        {
+            return sampling::sum_half_axis(src, layout, axis);
+        }
+    }
     if !ready(src, n) || n == 0 || rank == 0 || !layout.is_contiguous() {
         return Ok(None);
     }
@@ -2898,6 +3004,8 @@ mod extra_tests {
 
     #[test]
     fn tts_kernels_compile_to_spirv() {
+        validate_glsl(SELECT_ROWS);
+        validate_glsl(&map_source("roundEven(v)"));
         // Naga rejects a constant division by zero even for infinity initializers.
         for source in [
             reduce_source("max"),

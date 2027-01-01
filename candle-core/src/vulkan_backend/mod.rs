@@ -121,14 +121,14 @@ pub(crate) struct VulkanContext {
     slab_mode: u8,
     limits: Limits,
     name: String,
-    vendor_id: u32,
+    // Discrete memory topology is independent of the preferred upload heap.
+    separate_memory: bool,
     device_type: vk::PhysicalDeviceType,
     rng: Mutex<(u64, rand::rngs::StdRng)>,
     /// Cleared after an unrecoverable dispatch error (e.g. device lost) so the
     /// remaining work keeps running on the CPU path.
     native_ok: AtomicBool,
-    /// GPU kernels are used by default on integrated GPUs and whenever the
-    /// tensor memory is device local.
+    /// Default for generic maps on devices with shared memory.
     default_native: bool,
     pub(crate) gpu: qgpu::GpuState,
 }
@@ -588,6 +588,13 @@ pub fn device_count() -> Result<usize> {
 /// APUs) before plain cached memory, and uncached memory last, preferring
 /// system memory over a BAR window. `CANDLE_VULKAN_MEMORY=device` puts device
 /// local types (resizable BAR) first instead.
+// A BAR can be host visible and device local without being unified memory.
+fn shared_memory(kind: vk::PhysicalDeviceType, flags: vk::MemoryPropertyFlags) -> bool {
+    kind == vk::PhysicalDeviceType::INTEGRATED_GPU
+        || (kind != vk::PhysicalDeviceType::DISCRETE_GPU
+            && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+}
+
 fn memory_type_order(props: &vk::PhysicalDeviceMemoryProperties) -> Vec<u32> {
     let prefer_device = std::env::var("CANDLE_VULKAN_MEMORY")
         .map(|v| v.eq_ignore_ascii_case("device"))
@@ -693,8 +700,7 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
     if portability_subset_ext {
         ext_names.push(ash::khr::portability_subset::NAME.as_ptr());
     }
-    let mut cooperative = props.vendor_id == 0x10de
-        && props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+    let mut cooperative = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
         && props.api_version >= vk::API_VERSION_1_2
         && has_device_ext(ash::khr::cooperative_matrix::NAME)
         && std::env::var_os("CANDLE_VULKAN_COOP").is_none_or(|v| v != "0")
@@ -783,10 +789,35 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
         subgroup_size,
     };
 
-    let unified = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
-        || memory_properties.memory_types[memory_types[0] as usize]
+    let separate_memory = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+        && memory_properties.memory_heaps[..memory_properties.memory_heap_count as usize]
+            .iter()
+            .any(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+    let unified = shared_memory(
+        props.device_type,
+        memory_properties.memory_types[memory_types[0] as usize].property_flags,
+    );
+    let mapped_local_types = memory_types.iter().fold(0u32, |mask, &i| {
+        let ty = memory_properties.memory_types[i as usize];
+        if ty
             .property_flags
-            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            && memory_properties.memory_heaps[ty.heap_index as usize].size >= 512 << 20
+        {
+            mask | (1 << i)
+        } else {
+            mask
+        }
+    });
+    let shuffle32 = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+        && props.api_version >= vk::API_VERSION_1_2
+        && subgroup_size == 32
+        && subgroup_props
+            .supported_stages
+            .contains(vk::ShaderStageFlags::COMPUTE)
+        && subgroup_props
+            .supported_operations
+            .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::SHUFFLE);
     let default_native = unified && props.device_type != vk::PhysicalDeviceType::CPU;
     let heap = memory_properties.memory_types[memory_types[0] as usize].heap_index as usize;
     let heap_size = memory_properties.memory_heaps[heap].size as usize;
@@ -806,21 +837,19 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
     let max_allocations = (props.limits.max_memory_allocation_count as usize).max(64);
 
     use rand::SeedableRng;
+    if std::env::var_os("CANDLE_VULKAN_PLACEMENT_TRACE").is_some() {
+        eprintln!("Vulkan ordinal={gpu_id} name={name} type={} heap={heap} separate={separate_memory} local_mask={mapped_local_types:#x} default_native={default_native} coop={cooperative} shuffle32={shuffle32}",memory_types[0]);
+    }
     Ok(VulkanContext {
         cooperative,
-        fast_local: cooperative
+        fast_local: separate_memory
+            && mapped_local_types != 0
             && std::env::var_os("CANDLE_VULKAN_RESIDENT").is_none_or(|v| v != "0"),
         // A separate transfer for every small output can cost more than re-recording.
         replay_q8: std::env::var_os("CANDLE_VULKAN_REPLAY").is_some_and(|v| v == "1"),
-        q8_shuffle: cooperative
-            && subgroup_props
-                .supported_operations
-                .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+        q8_shuffle: shuffle32
             && std::env::var_os("CANDLE_VULKAN_Q8_SHUFFLE").is_none_or(|v| v != "0"),
-        bf16_shuffle: cooperative
-            && subgroup_props
-                .supported_operations
-                .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+        bf16_shuffle: shuffle32
             && std::env::var_os("CANDLE_VULKAN_BF16_SHUFFLE").is_none_or(|v| v != "0"),
         shared,
         physical,
@@ -837,18 +866,7 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
         pipeline_cache,
         pipeline_cache_path,
         memory_properties,
-        mapped_local_types: memory_types.iter().fold(0, |mask, &i| {
-            let ty = memory_properties.memory_types[i as usize];
-            if ty
-                .property_flags
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                && memory_properties.memory_heaps[ty.heap_index as usize].size >= 512 << 20
-            {
-                mask | (1 << i)
-            } else {
-                mask
-            }
-        }),
+        mapped_local_types,
         memory_types,
         memory_budget_ext,
         allocated_bytes: AtomicUsize::new(0),
@@ -860,7 +878,7 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanContext> {
         slab_mode,
         limits,
         name,
-        vendor_id: props.vendor_id,
+        separate_memory,
         device_type: props.device_type,
         rng: Mutex::new((
             DEFAULT_SEED,
@@ -1043,7 +1061,7 @@ impl VulkanDevice {
     /// writes: the previous user may still be in the current command buffer.
     pub(crate) fn alloc_kernel_output(&self, numel: usize, dtype: DType) -> Result<VulkanStorage> {
         let local = self.ctx().fast_local
-            && matches!(dtype, DType::F16 | DType::F32)
+            && matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
             && (1024..=8 << 20).contains(&numel);
         self.allocate(numel, dtype, true, local)
     }
@@ -2187,10 +2205,10 @@ impl BackendDevice for VulkanDevice {
         // Small, zero-initialized BHSD buffers (e.g. preallocated KV caches)
         // are repeatedly updated by copy2d and read by strided attention.
         // Initialization is a mapped host write, so never reuse pending scratch.
-        let resident = dtype == DType::BF16
-            && self.ctx().cooperative
+        let resident = matches!(dtype, DType::BF16 | DType::F16)
+            && self.ctx().fast_local
             && matches!(shape.dims(), [1, _, _, 64 | 128])
-            && self.prefer_resident(shape.elem_count());
+            && shape.elem_count() <= 8 << 20;
         let storage = self.allocate(shape.elem_count(), dtype, false, resident)?;
         if storage.capacity_bytes > 0 {
             unsafe { std::ptr::write_bytes(storage.mapped, 0, storage.capacity_bytes) };
@@ -2353,4 +2371,23 @@ fn host_matmul_row_invariant(
         &Layout::contiguous(1),
         1,
     )
+}
+
+#[cfg(test)]
+mod memory_policy_tests {
+    use super::*;
+    #[test]
+    fn bar_is_not_shared_memory() {
+        use vk::PhysicalDeviceType as Gpu;
+        let mapped = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let bar = mapped | vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        assert!(!shared_memory(Gpu::DISCRETE_GPU, bar));
+        assert!(!shared_memory(
+            Gpu::DISCRETE_GPU,
+            bar | vk::MemoryPropertyFlags::HOST_CACHED
+        ));
+        assert!(shared_memory(Gpu::INTEGRATED_GPU, mapped));
+        assert!(shared_memory(Gpu::INTEGRATED_GPU, bar));
+        assert!(!shared_memory(Gpu::VIRTUAL_GPU, mapped));
+    }
 }

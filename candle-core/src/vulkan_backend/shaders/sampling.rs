@@ -228,7 +228,13 @@ fn sampling_shaders_compile_to_spirv() {
             assert!(!glsl_to_spirv(&sum_source(dtype, n)).unwrap().is_empty());
         }
     }
-    for source in [MASKED_SCALE, SUM_AXIS, include_str!("sample50.comp")] {
+    for source in [
+        &axis_source(DType::F16),
+        &axis_source(DType::BF16),
+        MASKED_SCALE,
+        SUM_AXIS,
+        include_str!("sample50.comp"),
+    ] {
         assert!(!glsl_to_spirv(source).unwrap().is_empty());
     }
 }
@@ -269,5 +275,70 @@ pub fn try_sample50(x: &Tensor, temp: f32, p: f32, draw: f32) -> Result<Option<T
             BackpropOp::none(),
             false,
         ))
+    })
+}
+
+// Non-trailing reductions follow the CPU left fold, including rounding each
+// intermediate sum back to the source precision. Two columns per invocation.
+const HALF_AXIS: &str = r#"#version 450
+layout(local_size_x=256) in;
+layout(set=0,binding=0) readonly buffer X {uint x[];};
+layout(set=0,binding=1) buffer Y {uint y[];};
+layout(push_constant,std430) uniform PC {uint count;uint off;uint length;uint inner;} pc;
+void main(){
+    for(uint i=gl_GlobalInvocationID.x;i<pc.count;i+=gl_NumWorkGroups.x*256u){
+        uint base=pc.off+(i/pc.inner)*pc.length*pc.inner+i%pc.inner;
+        uint acc=0u;
+        for(uint j=0u;j<pc.length;j++){
+            acc=packHalf2x16(unpackHalf2x16(acc)+unpackHalf2x16(x[base+j*pc.inner]));
+        }
+        y[i]=acc;
+    }
+}"#;
+
+// Some drivers truncate packHalf2x16. Each finite sum of two half values
+// is a multiple of 2^-24, so subnormal results already fit exactly.
+fn axis_source(dtype: DType) -> String {
+    if dtype == DType::BF16 {
+        return packed_source(HALF_AXIS.to_owned(), dtype);
+    }
+    let helper = r#"#version 450
+uint half_rne(float v) {
+    uint b=floatBitsToUint(v);
+    uint sign=(b>>16u)&0x8000u;
+    uint a=b&0x7fffffffu;
+    if(a>=0x477ff000u) return sign|(a>0x7f800000u?0x7e00u:0x7c00u);
+    if(a<0x38800000u) return sign|uint(abs(v)*16777216.0);
+    return sign|((a+0xfffu+((a>>13u)&1u)-0x38000000u)>>13u);
+}
+uint pack_rne(vec2 v) { return half_rne(v.x)|(half_rne(v.y)<<16u); }"#;
+    HALF_AXIS
+        .replace("acc=packHalf2x16", "acc=pack_rne")
+        .replace("#version 450", helper)
+}
+
+pub(super) fn sum_half_axis(
+    src: &VulkanStorage,
+    l: &Layout,
+    axis: usize,
+) -> Result<Option<VulkanStorage>> {
+    let Some(off) = half::pairs(src, l) else {
+        return Ok(None);
+    };
+    let len = l.dims()[axis];
+    let inner = l.dims()[axis + 1..].iter().product::<usize>();
+    if !(2..=64).contains(&len) || !inner.is_multiple_of(2) {
+        return Ok(None);
+    }
+    let n = l.shape().elem_count() / len;
+    let dev = &src.device;
+    attempt("sum_half_axis", || {
+        let k = kernel(dev, &format!("sum_axis_{:?}", src.dtype), 2, 16, || {
+            axis_source(src.dtype)
+        })?;
+        let out = dev.alloc_kernel_output(n, src.dtype)?;
+        let args = Push::new().u(n / 2).u(off).u(len).u(inner / 2);
+        run(dev, &k, &[src, &out], &args.0, groups_1d(dev, n / 2))?;
+        Ok(out)
     })
 }

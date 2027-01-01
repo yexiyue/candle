@@ -518,7 +518,7 @@ impl<'a> MatmulBand<'a> {
         let ctx = dev.ctx();
         let offset = input_bytes.next_multiple_of(16);
         let size = offset.saturating_add(output_bytes);
-        if nvidia_host_memory(ctx)
+        if discrete_buffers(ctx)
             && shaders::exec_mode() == shaders::ExecMode::Auto
             && output_bytes >= 128 << 10
             && size <= scratch_cap()
@@ -3133,7 +3133,7 @@ pub(crate) fn mirror_of(rhs: &VulkanStorage, force: bool) -> Option<Arc<GpuBuf>>
     // in the same stream as the projection, including when a preceding shader
     // produced the weight. The batch barrier orders the copy and first read.
     // flush_for tracks both buffers for host writes and destruction.
-    if nvidia_host_memory(rhs.device.ctx())
+    if discrete_buffers(rhs.device.ctx())
         && shaders::exec_mode() == shaders::ExecMode::Auto
         && size == rhs.capacity_bytes
     {
@@ -3248,10 +3248,10 @@ fn host_route_ok(
     ok
 }
 
-/// Discrete NVIDIA with ordinary tensors mapped in system memory.
+/// Discrete GPU with a separate device-local heap.
 /// Keep explicitly selected local memory and integrated devices on their existing paths.
-pub(super) fn nvidia_host_memory(ctx: &VulkanContext) -> bool {
-    ctx.vendor_id == 0x10de && is_discrete(ctx) && !unified(ctx)
+pub(super) fn discrete_buffers(ctx: &VulkanContext) -> bool {
+    ctx.separate_memory && is_discrete(ctx) && !unified(ctx)
 }
 
 /// Keep half-precision activations packed across projections. On discrete devices, bind the
@@ -3260,7 +3260,7 @@ pub(super) fn nvidia_host_memory(ctx: &VulkanContext) -> bool {
 fn packed_bindings(dev: &VulkanDevice, buffers: [&VulkanStorage; 3]) -> Result<Vec<Bind>> {
     let mut binds = shaders::storage_bindings(dev, &buffers)?;
     let weight = buffers[1];
-    if nvidia_host_memory(dev.ctx()) && weight.capacity_bytes >= 32 << 10 {
+    if discrete_buffers(dev.ctx()) && weight.capacity_bytes >= 32 << 10 {
         // The weight retains the mirror until mutation or drop.
         if let Some(local) = mirror_of(weight, true) {
             if local.size as u64 >= binds[1].range {
@@ -3376,7 +3376,7 @@ pub(crate) fn dense_matmul(
     let fixed = shaders::exec_mode() == shaders::ExecMode::Gpu;
     let mixed_f32_p16 = lhs.dtype == DType::F32 && matches!(rhs.dtype, DType::BF16 | DType::F16);
     let packed_discrete = !fixed
-        && nvidia_host_memory(dev.ctx())
+        && discrete_buffers(dev.ctx())
         && rhs.dtype == lhs.dtype
         && (lhs.dtype == DType::F16 || (lhs.dtype == DType::BF16 && (1..=4).contains(&(b * m))));
     let short_half = matches!(lhs.dtype, DType::F16 | DType::BF16)
@@ -3384,7 +3384,17 @@ pub(crate) fn dense_matmul(
         && (packed_discrete || unified(dev.ctx()))
         && (1..=32).contains(&(b * m))
         && rhs.capacity_bytes >= (128 << 10);
-    let worthwhile = fixed || short_half
+    // Reuse the mirror of medium linear weights rather than repeatedly
+    // downloading both operands when an open compute batch reaches a small M.
+    let medium = discrete_buffers(dev.ctx())
+        && lhs.dtype == DType::F32
+        && rhs.dtype == DType::F32
+        && (5..=32).contains(&(b * m))
+        && k >= 256
+        && n >= 256
+        && rhs.capacity_bytes >= 1 << 20
+        && shaders::batch_continuation_enabled(dev);
+    let worthwhile = fixed || medium || short_half
         || rhs.capacity_bytes >= MIRROR_MIN_BYTES
         // Local speech transformers also use short, wide FP16 K/V projections.
         // On shared memory they need no weight mirror or transfer over PCIe.

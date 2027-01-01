@@ -290,3 +290,11 @@ Windows 11 28000、驱动 621.47。只在协作矩阵检测通过的 NVIDIA 路�
 帧内存测试覆盖更新输入、释放临时张量和代次失效。Qwen3-TTS 0.6B 的真实帧能重放，但发现与逐算子前向的声学码差异。保持实验关闭，不作为等价路径。应用必须复制出帧结果，避免下一次重放改写旧数据。
 
 `try_sample50` 仅覆盖单行 3072 个 FP32 logits。使用宿主提供的一次随机抽样，在设备上排序、截断并按词表顺序累加。边界并列或接近概率阈值时返回哨兵 3072，调用方须恢复随机数状态并走参考实现，不能把哨兵交给嵌入表。`try_residual_norm` 同时返回残差和归一化结果，先将中间和舍入至 FP16 再按原顺序归约。
+
+## 2027-01-01 Windows 双 GPU 复核
+
+本节替代前文按 NVIDIA 或协作矩阵能力决定常驻与原生调度的说明。独显 BAR 即使同时可由 CPU 映射且位于本地堆，也按独显处理。共享内存设备保留原生路径。普通缓冲区仍优先可缓存的主机内存，独显在存在可映射、可用的本地内存类型且对应堆至少 512 MiB 时允许激活和部分半精度 KV 优先本地分配。堆大小不能保证可用预算，仍可能回退。显式 `CANDLE_VULKAN_MEMORY=device` 仅用于对照。设置 `CANDLE_VULKAN_PLACEMENT_TRACE=1` 可查看枚举顺序中的序号、名称、首选类型及能力判定，实际分配还受每个 buffer 的类型掩码限制。
+
+BF16 与 Q8 子组路径独立检查 Vulkan 版本、计算阶段、子组宽度 32 和 shuffle。协作矩阵仍检查设备扩展、特性与支持的矩阵规格。条件不足时使用兼容路径。Intel 和 Apple 尚未在本轮实测，Metal 后端未改。
+
+新增非末轴成对求和、逐行广播选择和无梯度 FP32 偶数舍入。AMD 核显上的 FP16 逐项累加在使用 packHalf2x16 时曾与 CPU 不一致，现显式执行最近偶数舍入。设置 `CANDLE_VULKAN_NATIVE=1` 和目标设备名后运行 `cargo test -p candle-core --features vulkan --test vulkan_tts portable_speech -- --ignored --nocapture`。Windows RTX 5070 与 AMD Radeon(TM) Graphics 均已通过。
