@@ -224,6 +224,13 @@ fn configured_devices(instance: &ash::Instance) -> Result<Vec<Adapter>> {
                 .map_err(|_| Error::Msg("vulkan: invalid device selector".into()))
         })
         .transpose()?;
+    // Some portability drivers initialize their queue-family table on first
+    // query. Serialize discovery on the shared instance, including the Vulkan
+    // count/data query pair. Do not cache the list or lock actual execution.
+    static DISCOVERY: Mutex<()> = Mutex::new(());
+    let _discovery = DISCOVERY
+        .lock()
+        .map_err(|_| Error::Msg("vulkan: device discovery poisoned".into()))?;
     select(adapters(instance)?, selector.as_deref())
 }
 

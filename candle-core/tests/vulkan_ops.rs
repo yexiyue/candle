@@ -103,3 +103,27 @@ fn fusion_and_convolution_preserve_shared_inputs(dev: &Device) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device, run alone to exercise first discovery"]
+fn concurrent_discovery_binds_the_same_physical_device() -> Result<()> {
+    let start = std::sync::Barrier::new(8);
+    let devices = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    Device::new_vulkan(0)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Result<Vec<_>>>()
+    })?;
+    for dev in &devices {
+        assert!(dev.same_device(&devices[0]));
+    }
+    Ok(())
+}
