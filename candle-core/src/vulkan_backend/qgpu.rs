@@ -36,6 +36,13 @@ fn mirrors_enabled_env() -> bool {
     *V.get_or_init(|| env_on("CANDLE_VULKAN_DENSE_MIRROR", true))
 }
 
+// Reducing the number of host waits can increase end-to-end audio time.
+// Keep this layout opt-in until a reliable device capability predicts a win.
+fn tall_gemm_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_on("CANDLE_VULKAN_TALL_GEMM", false))
+}
+
 fn act_enabled_env() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| env_on("CANDLE_VULKAN_ACT_MATMUL", true))
@@ -3405,7 +3412,8 @@ pub(crate) fn dense_matmul(
         && shaders::native_policy(dev, true);
     // Tall audio projections can have tiny weights yet hundreds of MFLOPs.
     // Bound a single tiled launch independently of vendor and mirror size.
-    let tall = lhs.dtype == DType::F16
+    let tall = tall_gemm_enabled()
+        && lhs.dtype == DType::F16
         && rhs.dtype == lhs.dtype
         && (packed_discrete || unified(dev.ctx()))
         && shaders::native_policy(dev, true)
