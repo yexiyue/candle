@@ -5,7 +5,7 @@ layout(set=0,binding=1) buffer Y {uint token[];};
 layout(push_constant,std430) uniform PC {float scale;float top_p;float draw;} pc;
 shared uint ids[4096];
 shared float scores[3072];
-shared float weights[50];
+shared float weights[128];
 float value(uint i){if(i>=3072u)return -3.402823e38;return scores[i];}
 void main(){
     uint lane=gl_LocalInvocationID.x;
@@ -33,15 +33,20 @@ void main(){
     if(lane==0u){
         token[0]=3072u;
         float peak=value(ids[0]);
-        if(value(ids[49])==value(ids[50]) || !(peak<3.4e38))return;
+        if(!(peak<3.4e38) || !(value(ids[49])>-3.402823e38))return;
+        // Top-k retains all ties at the threshold. Only the nucleus boundary
+        // needs the CPU policy if it actually splits a group of equal scores.
+        uint kept=50u;
+        while(kept<128u && value(ids[kept])==value(ids[49]))kept++;
+        if(value(ids[kept])==value(ids[49]))return;
         float total=0.;
-        for(uint i=0u;i<50u;i++){
+        for(uint i=0u;i<kept;i++){
             float w=exp(value(ids[i])-peak);
             weights[i]=w;total+=w;
         }
-        uint count=50u;
+        uint count=kept;
         float prefix=0.;
-        for(uint i=0u;i<50u;i++){
+        for(uint i=0u;i<kept;i++){
             prefix+=weights[i]/total;
             if(abs(prefix-pc.top_p)<0.00001)return;
             if(prefix>pc.top_p){

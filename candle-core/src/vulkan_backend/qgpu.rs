@@ -3357,6 +3357,15 @@ fn cooperative_product(
     Ok(Some(out))
 }
 
+fn tiled_source(row_major: bool) -> String {
+    let source = include_str!("tiled_gemm.comp");
+    if row_major {
+        source.replacen("#version 450", "#version 450\n#define ROW_MAJOR_RHS 1", 1)
+    } else {
+        source.to_owned()
+    }
+}
+
 pub(crate) fn dense_matmul(
     lhs: &VulkanStorage,
     rhs: &VulkanStorage,
@@ -3385,7 +3394,7 @@ pub(crate) fn dense_matmul(
         && (1..=32).contains(&(b * m))
         && rhs.capacity_bytes >= (128 << 10);
     // Reuse the mirror of medium linear weights rather than repeatedly
-    // downloading both operands when an open compute batch reaches a small M.
+    // downloading both operands on small M, even after a decoder flush.
     let medium = discrete_buffers(dev.ctx())
         && lhs.dtype == DType::F32
         && rhs.dtype == DType::F32
@@ -3393,8 +3402,21 @@ pub(crate) fn dense_matmul(
         && k >= 256
         && n >= 256
         && rhs.capacity_bytes >= 1 << 20
-        && shaders::batch_continuation_enabled(dev);
-    let worthwhile = fixed || medium || short_half
+        && shaders::native_policy(dev, true);
+    // Tall audio projections can have tiny weights yet hundreds of MFLOPs.
+    // Bound a single tiled launch independently of vendor and mirror size.
+    let tall = lhs.dtype == DType::F16
+        && rhs.dtype == lhs.dtype
+        && (packed_discrete || unified(dev.ctx()))
+        && shaders::native_policy(dev, true)
+        && rhs_l.stride().ends_with(&[n, 1])
+        && (33..=8192).contains(&(b * m))
+        && (32..=1024).contains(&k)
+        && (32..=1024).contains(&n)
+        && n.is_multiple_of(32)
+        && k.is_multiple_of(32)
+        && (b * m).next_multiple_of(32) * n * k <= 1 << 27;
+    let worthwhile = fixed || medium || short_half || tall
         || rhs.capacity_bytes >= MIRROR_MIN_BYTES
         // Local speech transformers also use short, wide FP16 K/V projections.
         // On shared memory they need no weight mirror or transfer over PCIe.
@@ -3523,6 +3545,7 @@ pub(crate) fn dense_matmul(
         )?;
         return Ok(Some(out));
     }
+    let row_major = tall;
     // The 32x32 packed tile also handles partial N.
     let tiled = big_m > 32
         && n.is_multiple_of(4)
@@ -3542,7 +3565,7 @@ pub(crate) fn dense_matmul(
         && rhs.dtype == DType::F16
         // Longer batched projections also fit the packed path. Bound padded
         // work per dispatch so large layers retain the banded implementation.
-        && (5..=512).contains(&big_m)
+        && ((5..=512).contains(&big_m) || (tall && tiled))
         && (big_m <= 256 || (tiled
             && big_m.next_multiple_of(32)
                 .saturating_mul(n.div_ceil(32))
@@ -3551,7 +3574,7 @@ pub(crate) fn dense_matmul(
         && n > 0
         && k > 0
         && (tiled || short)
-        && (sbk, sbn) == (1, k)
+        && ((sbk, sbn) == (1, k) || (row_major && tiled))
         && w_off.is_multiple_of(4)
         && lhs_l.is_contiguous()
         && lhs_l.start_offset().is_multiple_of(4)
@@ -3562,7 +3585,7 @@ pub(crate) fn dense_matmul(
         && rhs.capacity_bytes as u64 <= dev.limits().max_storage_buffer_range
         && (big_m * n * 2) as u64 <= dev.limits().max_storage_buffer_range
     {
-        if packed_discrete {
+        if packed_discrete && !row_major {
             if let Some(out) =
                 cooperative_product(lhs, rhs, lhs_l.start_offset(), w_off, (big_m, n, k))?
             {
@@ -3570,9 +3593,12 @@ pub(crate) fn dense_matmul(
             }
         }
         if tiled {
-            let pipeline = shaders::kernel(dev, "tiled_gemm_f16", 3, 20, || {
-                include_str!("tiled_gemm.comp").to_owned()
-            })?;
+            let name = if row_major {
+                "tiled_gemm_nn_f16"
+            } else {
+                "tiled_gemm_f16"
+            };
+            let pipeline = shaders::kernel(dev, name, 3, 20, || tiled_source(row_major))?;
             let out = dev.alloc_kernel_output(big_m * n, DType::F16)?;
             let args = push(&[big_m, n, k, lhs_l.start_offset(), w_off]);
             packed_product(
@@ -4008,6 +4034,8 @@ mod tests {
 
     #[test]
     fn kquant_shaders_validate() {
+        validate(&super::tiled_source(true));
+        validate(&super::tiled_source(false));
         for fmt in [
             QuantFmt::Q8_0,
             QuantFmt::Q4_0,

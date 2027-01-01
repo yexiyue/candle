@@ -29,8 +29,13 @@ vec4 accumulate(vec4 sum, vec4 v, mat4 weights) {
 mat4 step4(mat4 tile, uint j) {
     uint ia = j * 33u + gl_LocalInvocationID.y * 4u;
     uint ib = j * 33u + gl_LocalInvocationID.x * 4u;
+#ifdef ROW_MAJOR_RHS
+    mat4 weights = mat4(decode(b[ib]), decode(b[ib+1u]),
+                        decode(b[ib+2u]), decode(b[ib+3u]));
+#else
     mat4 weights = transpose(mat4(decode(b[ib]), decode(b[ib+1u]),
                                    decode(b[ib+2u]), decode(b[ib+3u])));
+#endif
     return mat4(accumulate(tile[0], decode(a[ia]), weights),
                 accumulate(tile[1], decode(a[ia+1u]), weights),
                 accumulate(tile[2], decode(a[ia+2u]), weights),
@@ -55,7 +60,12 @@ void main() {
             uint ix = min(row+i, pc.m-1u);
             uint iw = min(col+i, pc.n-1u);
             a[tx*33u+i] = x[(pc.x0 + ix*pc.k + k)/4u + tx];
+#ifdef ROW_MAJOR_RHS
+            // A thread loads four neighbouring output columns, not four K values.
+            b[(i/4u)*33u+tx*4u+i%4u] = w[(pc.w0+(k+i)*pc.n+col)/4u+tx];
+#else
             b[tx*33u+i] = w[(pc.w0 + iw*pc.k + k)/4u + tx];
+#endif
         }
         barrier();
         for (uint j=0u; j<8u; j+=4u) {

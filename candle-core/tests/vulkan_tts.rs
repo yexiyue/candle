@@ -738,3 +738,70 @@ fn portable_speech_reductions_and_broadcast_mask() -> candle_core::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device with native projections"]
+fn portable_audio_tiles_tails_and_ties() -> Result<()> {
+    let dev = Device::new_vulkan(0)?;
+    let (m, n, k) = (513, 128, 64);
+    let input = Tensor::from_vec(values(m * k), (m, k), &Device::Cpu)?;
+    let rhs = Tensor::from_vec(values(k * n), (k, n), &Device::Cpu)?;
+    let expected = input.matmul(&rhs)?.flatten_all()?.to_vec1::<f32>()?;
+    let input = input.to_dtype(DType::F16)?.to_device(&dev)?;
+    let rhs = rhs.to_dtype(DType::F16)?.to_device(&dev)?;
+    let before = shaders::native_exec_count();
+    let out = input.matmul(&rhs)?;
+    assert!(shaders::native_exec_count() > before);
+    for (i, (a, b)) in out
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?
+        .into_iter()
+        .zip(expected)
+        .enumerate()
+    {
+        assert_eq!(a, b, "projection {i}");
+    }
+    for (left, right) in [(5, 955), (3, 7)] {
+        let cat = |device: &Device| -> Result<Tensor> {
+            let make = |width| {
+                Tensor::from_vec(values(256 * width), (256, width), &Device::Cpu)?
+                    .to_dtype(DType::F16)?
+                    .to_device(device)
+            };
+            Tensor::cat(&[make(left)?, make(right)?], 1)
+        };
+        let expected = cat(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let actual = cat(&dev)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for (i, (a, b)) in actual.into_iter().zip(expected).enumerate() {
+            assert_eq!(a, b, "copy {i}");
+        }
+    }
+    // Updating a single odd-width region must not zero either neighbour.
+    let dst = Tensor::ones((3, 10), DType::F16, &dev)?;
+    let patch = Tensor::zeros((3, 5), DType::F16, &dev)?;
+    dst.slice_set(&patch, 1, 3)?;
+    assert_eq!(
+        dst.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+        vec![vec![1., 1., 1., 0., 0., 0., 0., 0., 1., 1.]; 3]
+    );
+    // A tie at rank 50 is safe when the nucleus ends earlier. Splitting
+    // the tied group itself must still request the CPU reference policy.
+    for (peak, expected) in [(12.0, 0u32), (0.0, 3072u32)] {
+        let mut data = vec![-50f32; 3072];
+        data[..60].fill(0.);
+        data[0] = peak;
+        let logits = Tensor::from_vec(data, (1, 3072), &dev)?;
+        let _pending = input.matmul(&rhs)?;
+        if let Some(id) = shaders::try_sample50(&logits, 1., 0.83, 0.2)? {
+            assert_eq!(id.to_vec1::<u32>()?, vec![expected]);
+        }
+    }
+    Ok(())
+}

@@ -2121,6 +2121,24 @@ impl BackendStorage for VulkanStorage {
         if shaders::copy2d(self, dst, d1, d2, src_s, dst_s, src_o, dst_o)? {
             return Ok(());
         }
+        // An idle stream may append a scalar, an embedding or odd-width
+        // audio rows. shaders::copy2d already validated both spans. Preserve
+        // untouched columns without downloading the entire destination.
+        if self.dtype == dst.dtype
+            && self.buffer != dst.buffer
+            && !self.prefer_local
+            && (d1 == 1 || dst_s >= d2)
+        {
+            let bytes = self.dtype.size_in_bytes();
+            let source = self.as_bytes()?;
+            let target = dst.as_bytes_mut()?;
+            for row in 0..d1 {
+                let i = (src_o + row * src_s) * bytes;
+                let j = (dst_o + row * dst_s) * bytes;
+                target[j..j + d2 * bytes].copy_from_slice(&source[i..i + d2 * bytes]);
+            }
+            return Ok(());
+        }
         let src = self.host_snapshot()?;
         let mut cpu = dst.host_snapshot()?;
         src.copy2d(&mut cpu, d1, d2, src_s, dst_s, src_o, dst_o)?;
