@@ -218,6 +218,7 @@ impl RocmStorage {
                         Self::new(col32, DType::F32, self.device.clone())
                             .to_dtype(&Layout::contiguous((col_elems,)), self.dtype)?
                             .buf
+                            .take()
                     } else {
                         return self.unsupported("conv_transpose1d", l);
                     }

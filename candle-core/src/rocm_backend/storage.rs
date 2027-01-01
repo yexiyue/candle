@@ -30,6 +30,12 @@ pub struct RocmStorage {
     pub(crate) device: RocmDevice,
 }
 
+impl Drop for RocmStorage {
+    fn drop(&mut self) {
+        self.device.recycle(&mut self.buf);
+    }
+}
+
 impl std::fmt::Debug for RocmStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RocmStorage")

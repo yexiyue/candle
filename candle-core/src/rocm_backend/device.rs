@@ -126,12 +126,50 @@ impl std::fmt::Display for RocmRuntimeInfo {
     }
 }
 
+// Exact sizes keep the public storage length and view bounds unchanged.
+// All users (including rocBLAS) submit to the same ordered NULL stream.
+// Storage releases the allocation only after the final use has been enqueued.
+// Never share these buffers across DeviceInner instances or independent streams.
+#[derive(Default)]
+struct Reuse {
+    by_size: HashMap<usize, Vec<DeviceBuffer<u8>>>,
+    bytes: usize,
+    count: usize,
+}
+
+impl Reuse {
+    const MAX_SIZE: usize = 4 << 20;
+    const MAX_BYTES: usize = 32 << 20;
+    const MAX_COUNT: usize = 256;
+
+    fn put(&mut self, buf: &mut DeviceBuffer<u8>) {
+        let size = buf.byte_size();
+        if self.count < Self::MAX_COUNT && self.bytes + size <= Self::MAX_BYTES {
+            self.by_size.entry(size).or_default().push(buf.take());
+            self.bytes += size;
+            self.count += 1;
+        }
+    }
+
+    fn get(&mut self, size: usize) -> Option<DeviceBuffer<u8>> {
+        let list = self.by_size.get_mut(&size)?;
+        let buf = list.pop()?;
+        if list.is_empty() {
+            self.by_size.remove(&size);
+        }
+        self.bytes -= size;
+        self.count -= 1;
+        Some(buf)
+    }
+}
+
 struct DeviceInner {
     ordinal: usize,
     hip: HipDevice,
     /// Created on first use, so that a GPU that the loaded rocBLAS cannot drive never touches it.
     blas: Mutex<Option<RocBlas>>,
     modules: Vec<OnceLock<std::result::Result<HipModule, String>>>,
+    reuse: Option<Mutex<Reuse>>,
     stream_ordered: bool,
     trim_on_sync: bool,
     rng: Mutex<RngState>,
@@ -215,19 +253,21 @@ impl RocmDevice {
         };
         let stream_ordered = env_flag("CANDLE_ROCM_ASYNC_ALLOC", true)
             && hip_runtime::memory::stream_ordered_alloc_supported();
-        // Trimming at every synchronize (and a release threshold of 0) re-maps the pool memory
-        // over and over: VRAM monitors show a sawtooth and allocations pay the latency. The pool
-        // keeps `pool_keep_bytes()` instead; `Device::trim_memory_pool` releases explicitly.
-        // `CANDLE_ROCM_TRIM_ON_SYNC=1` / `CANDLE_ROCM_POOL_RELEASE_ZERO=1` restore the old policy.
+        // Reuse is independent of the HIP pool release threshold. Respect
+        // low-memory configurations and explicit trimming even on Windows.
         let trim_on_sync = env_flag("CANDLE_ROCM_TRIM_ON_SYNC", false);
+        let keep = if env_flag("CANDLE_ROCM_POOL_RELEASE_ZERO", false) {
+            0
+        } else {
+            pool_keep_bytes()
+        };
         if stream_ordered {
-            let keep = if env_flag("CANDLE_ROCM_POOL_RELEASE_ZERO", false) {
-                0
-            } else {
-                pool_keep_bytes()
-            };
             let _ = hip_runtime::memory::set_pool_release_threshold(ordinal as i32, keep);
         }
+        let reuse = stream_ordered
+            && !trim_on_sync
+            && keep >= Reuse::MAX_BYTES as u64
+            && env_flag("CANDLE_ROCM_REUSE", cfg!(target_os = "windows"));
         let modules = Module::ALL.iter().map(|_| OnceLock::new()).collect();
         Ok(Self {
             inner: Arc::new(DeviceInner {
@@ -235,6 +275,7 @@ impl RocmDevice {
                 hip,
                 blas: Mutex::new(blas),
                 modules,
+                reuse: reuse.then(Mutex::default),
                 stream_ordered,
                 trim_on_sync,
                 rng: Mutex::new(RngState {
@@ -332,6 +373,7 @@ impl RocmDevice {
     /// Waits for all the work queued on the device (`hipDeviceSynchronize`), whatever the thread.
     pub fn synchronize_all(&self) -> Result<()> {
         self.set_current()?;
+        self.clear_reuse();
         super::SYNCS.fetch_add(1, Ordering::Relaxed);
         self.inner
             .hip
@@ -466,10 +508,48 @@ impl RocmDevice {
         self.launch(func, (grid, 1, 1), (block, 1, 1), 0, args)
     }
 
+    pub(super) fn recycle(&self, buf: &mut DeviceBuffer<u8>) {
+        if let Some(pool) = &self.inner.reuse {
+            if (1..=Reuse::MAX_SIZE).contains(&buf.byte_size()) {
+                pool.lock().unwrap_or_else(|e| e.into_inner()).put(buf);
+            }
+        }
+    }
+
+    /// Bytes kept by the optional exact-size reuse cache on this device.
+    /// Included in live buffer bytes, unlike unused memory in the HIP driver pool.
+    /// Returns None when the cache is disabled.
+    pub fn cached_buffer_bytes(&self) -> Option<usize> {
+        self.inner
+            .reuse
+            .as_ref()
+            .map(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).bytes)
+    }
+
+    fn clear_reuse(&self) -> bool {
+        let Some(pool) = &self.inner.reuse else {
+            return false;
+        };
+        // Release the lock before enqueuing frees in the HIP runtime.
+        let old = std::mem::take(&mut *pool.lock().unwrap_or_else(|e| e.into_inner()));
+        old.count != 0
+    }
+
     pub(crate) fn alloc(&self, bytes: usize) -> Result<DeviceBuffer<u8>> {
         self.set_current()?;
         if self.inner.stream_ordered {
-            DeviceBuffer::<u8>::alloc_async(bytes).w()
+            if let Some(pool) = &self.inner.reuse {
+                if let Some(buf) = pool.lock().unwrap_or_else(|e| e.into_inner()).get(bytes) {
+                    return Ok(buf);
+                }
+            }
+            match DeviceBuffer::<u8>::alloc_async(bytes) {
+                Err(HipError::HipRuntimeError {
+                    code: hip_sys::hip_runtime::HIP_ERROR_OUT_OF_MEMORY,
+                    ..
+                }) if self.clear_reuse() => DeviceBuffer::<u8>::alloc_async(bytes).w(),
+                result => result.w(),
+            }
         } else {
             DeviceBuffer::<u8>::alloc(bytes).w()
         }
@@ -744,13 +824,7 @@ impl BackendDevice for RocmDevice {
     }
 
     fn synchronize(&self) -> Result<()> {
-        self.set_current()?;
-        super::SYNCS.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .hip
-            .synchronize()
-            .inspect_err(|_| self.inner.failed.store(true, Ordering::Release))
-            .w()?;
+        self.synchronize_all()?;
         if self.inner.trim_on_sync {
             hip_runtime::memory::trim_default_pool(self.ordinal() as i32).w()?;
         }

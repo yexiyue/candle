@@ -171,7 +171,11 @@ The GPU development branch is `feat/gpu-inference`. Windows HIP compilation
 and adapter inventory are separate from Radeon inference qualification.
 Use separate processes with `CANDLE_ROCM_GEMM=hip` and `rocblas` for
 controlled comparisons. The latter requires a successful isolated probe.
-Buffer high-water marks count requested bytes, excluding pool reservations.
+Buffer high-water marks count requested bytes, including the device's
+bounded exact-size storage cache and excluding HIP pool reservations.
+On Windows the cache requires ordered allocation on the shared NULL stream,
+no trim on sync and a pool threshold of at least 32 MiB. Set
+`CANDLE_ROCM_REUSE=0` before device creation to disable it.
 
 Local addition based on Qntology 70bb874, with no upstream PR. See
 [ROCm build and qualification](rocm/README.md). The optional feature uses the

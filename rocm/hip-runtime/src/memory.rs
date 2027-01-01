@@ -17,6 +17,18 @@ pub struct DeviceBuffer<T> {
 }
 
 impl<T: Copy> DeviceBuffer<T> {
+    /// Move the allocation out without calling the driver, leaving an empty buffer.
+    pub fn take(&mut self) -> Self {
+        let empty = Self {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+            stream_ordered: self.stream_ordered,
+            device: self.device,
+            _phantom: PhantomData,
+        };
+        std::mem::replace(self, empty)
+    }
+
     pub fn alloc(len: usize) -> Result<Self> {
         Self::allocate(len, false)
     }

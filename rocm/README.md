@@ -38,6 +38,16 @@ cargo test -p candle-core --release --features rocm --test rocm_tts -- --ignored
 
 `counters()` 分开统计显式同步、成功的非空主机复制调用数和传输字节。复制调用数不能视为测得的 CPU 阻塞次数。进程内 `live_buffer_bytes` 和 `peak_buffer_bytes` 是所有设备的 DeviceBuffer 请求字节，异步释放按成功入队计，释放失败保留字节并增加 `free_failures`。峰值为进程高水位，不能做逐轮差值，不覆盖驱动、内存池保留量和外部库工作区。
 
+## 同流临时缓冲复用
+
+2027-01-02。Windows 使用 HIP 有序分配、未指定每次同步修剪且驱动池保留阈值至少 32 MiB 时，默认复用同一个设备实例的临时存储。仅匹配精确字节数，单块不超过 4 MiB，总量最多 32 MiB 和 256 块。只对当前有序 NULL 流成立。新增独立流或改变 rocBLAS 绑定时需重新验证。禁止跨流直接复用。
+
+- 设置 `CANDLE_ROCM_REUSE=0` 关闭，其他平台可显式设为 1 试验。同步分配、`CANDLE_ROCM_POOL_RELEASE_ZERO=1`、`CANDLE_ROCM_TRIM_ON_SYNC=1` 和较小的保留阈值始终优先。
+- `cached_buffer_bytes()` 为保留的请求字节，已计入存活量。设备显式同步先释放缓存，HIP 驱动池另计。异步分配报告显存不足且有缓存可释放时，清空缓存并重试一次，其他错误直接返回。
+- 在同一 RX 9060 XT 强制 rocBLAS，使用同一候选程序分别关闭和开启缓存。每侧独立进程，冷启动 1 次、预热 2 次、热运行 6 次。Qwen3-TTS、VoxCPM2 和 OmniVoice 短句热合成中位数依次从 2768.5、2749、1208 ms 降至 2016、2509.5、558 ms。每个模型 9 对 WAV 逐字节一致。该结果仅覆盖上述工作负载，不能外推到其他设备或并发流。
+
+最终实现分别强制 HIP、强制 rocBLAS、关闭复用和设为零保留阈值，四组各通过全部 6 项设备测试。新增用例覆盖精确尺寸、不同尺寸隔离、复写结果及同步后存活字节恢复。
+
 ## Windows 应用目录与设备身份
 
 2027-01-01 在 Windows 11 26H1、驱动 32.0.31044.16 上，系统自带 `amdhip64_7.dll` 报告 HIP 7.2.60201。仅把 Core SDK 的 bin 放在 PATH 首位仍加载系统运行库。将测试程序与匹配的运行库、依赖和隔离探针放在同一专用目录后，`list` 确认为 HIP 7.17.26434。不要修改 System32，也不要绕过版本检查。保留同一 SDK 的库相对路径和许可声明。Windows 上用 `cargo test --no-run` 编译后，可从该目录直接运行生成的测试程序并传入 `--ignored --test-threads=1`。
@@ -67,7 +77,7 @@ Windows x64 交叉目标构建，Core 10.2.0 的 clang 重新编译 gfx1200，�
 
 | 本地范围 | 依据和取舍 |
 | --- | --- |
-| hip-sys、hip-runtime | 上游同名目录中的必要 FFI、模块、内存、设备、错误和 BLAS。按 SDK 根目录延迟解析 rocBLAS，复用 HIP 默认有序流及原生内存池，去除独立回收缓存和运行时编译 |
+| hip-sys、hip-runtime | 上游同名目录中的必要 FFI、模块、内存、设备、错误和 BLAS。按 SDK 根目录延迟解析 rocBLAS，复用 HIP 默认有序流及原生内存池，移除上游独立回收缓存和运行时编译，同流存储复用由 Candle 设备层管理 |
 | kernels/src | 上游 candle-core/kernels 的同名 HIP 源与公共头，独立编译和嵌入。新增 fused.hip 与 CUDA 共享 tts.cuh，注意力和归约不依赖固定波宽 |
 | candle-core/src/rocm_backend | 上游 device、storage、utils 和 mod，接入本 fork 设备与存储，增加隔离探测、融合入口和计数器。未支持的常规算子返回错误 |
 | candle-core/src/quantized/rocm.rs、sort.rs | 上游同名模块的行点积、分块解量化加 GEMM、排序。量化加载与量化转换有区别，设备权重重新量化仍需主机参与 |

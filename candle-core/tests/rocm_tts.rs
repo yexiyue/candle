@@ -138,6 +138,9 @@ fn layout_and_audio(d: &Device) -> Result<Vec<Vec<f32>>> {
 fn strided_broadcast_indices_reduction_and_audio_reuse() -> Result<()> {
     let d = device()?;
     let expected = layout_and_audio(&Device::Cpu)?;
+    // Match the quiescent state at the end of the test even if a previous
+    // test retained buffers on the same device.
+    d.synchronize()?;
     let before = counters();
     for _ in 0..16 {
         assert_eq!(layout_and_audio(&d)?, expected);
@@ -150,5 +153,36 @@ fn strided_broadcast_indices_reduction_and_audio_reuse() -> Result<()> {
     assert!(after.peak_buffer_bytes > before.live_buffer_bytes);
     assert_eq!(after.free_failures, before.free_failures);
     assert_eq!(after.live_buffer_bytes, before.live_buffer_bytes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm hardware"]
+fn exact_size_reuse_drains_on_sync() -> Result<()> {
+    let d = device()?;
+    let gpu = d.as_rocm_device()?;
+    d.synchronize()?;
+    let before = counters();
+    let enabled = gpu.cached_buffer_bytes().is_some();
+    let make = |n: usize| Tensor::from_vec(vec![7u32; n], n, &d);
+    drop(make(257)?);
+    if enabled {
+        assert_eq!(gpu.cached_buffer_bytes(), Some(257 * 4));
+    }
+    let other = make(256)?;
+    if enabled {
+        assert_eq!(gpu.cached_buffer_bytes(), Some(257 * 4));
+    }
+    let same = Tensor::from_vec(vec![9u32; 257], 257, &d)?;
+    if enabled {
+        assert_eq!(gpu.cached_buffer_bytes(), Some(0));
+    }
+    assert_eq!(same.to_vec1::<u32>()?, vec![9; 257]);
+    assert_eq!(other.to_vec1::<u32>()?, vec![7; 256]);
+    drop((same, other));
+    gpu.synchronize_all()?;
+    assert_eq!(gpu.cached_buffer_bytes().unwrap_or(0), 0);
+    assert_eq!(counters().live_buffer_bytes, before.live_buffer_bytes);
+    assert_eq!(counters().free_failures, before.free_failures);
     Ok(())
 }
