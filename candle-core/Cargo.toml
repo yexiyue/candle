@@ -11,6 +11,9 @@ license = "Apache-2.0"
 readme = "README.md"
 
 [dependencies]
+hip-sys = { path = "../rocm/hip-sys", optional = true }
+hip-runtime = { path = "../rocm/hip-runtime", optional = true }
+candle-rocm-kernels = { path = "../rocm/kernels", optional = true }
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"], optional = true }
 naga = { version = "27", default-features = false, features = ["glsl-in", "spv-out"], optional = true }
 accelerate-src = { workspace = true, optional = true }
@@ -48,6 +51,7 @@ clap = { workspace = true }
 criterion = { workspace = true }
 
 [features]
+rocm = ["dep:hip-sys", "dep:hip-runtime", "dep:candle-rocm-kernels"]
 vulkan = ["dep:ash", "dep:naga"]
 default = []
 cuda = ["cudarc", "dep:candle-kernels"]
@@ -82,3 +86,7 @@ required-features = ["cutile"]
 [[example]]
 name = "vulkan_projection"
 required-features = ["vulkan"]
+
+[[example]]
+name = "candle-rocm-probe"
+required-features = ["rocm"]

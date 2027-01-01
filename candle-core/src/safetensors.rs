@@ -226,6 +226,8 @@ impl Tensor {
             DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
                 // For dummy types, create storage with raw bytes
                 let storage = match device {
+                    #[cfg(feature = "rocm")]
+                    Device::Rocm(_) => crate::bail!("unsupported packed Rocm dtype {dtype:?}"),
                     #[cfg(feature = "vulkan")]
                     Device::Vulkan(_) => crate::bail!("unsupported packed Vulkan dtype {dtype:?}"),
                     Device::Cpu => {
@@ -332,6 +334,8 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
 
     // Create storage with the appropriate dummy type variant
     let storage = match device {
+        #[cfg(feature = "rocm")]
+        Device::Rocm(_) => crate::bail!("unsupported packed Rocm dtype {dtype:?}"),
         #[cfg(feature = "vulkan")]
         Device::Vulkan(_) => crate::bail!("unsupported packed Vulkan dtype {dtype:?}"),
         Device::Cpu => {

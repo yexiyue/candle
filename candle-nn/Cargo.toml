@@ -33,6 +33,7 @@ rand_distr = { workspace = true }
 criterion = { workspace = true }
 
 [features]
+rocm = ["candle/rocm"]
 vulkan = ["candle/vulkan"]
 default = []
 accelerate = ["dep:accelerate-src", "candle/accelerate"]

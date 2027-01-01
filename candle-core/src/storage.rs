@@ -13,6 +13,8 @@ pub enum Storage {
     Cpu(CpuStorage),
     Cuda(CudaStorage),
     Metal(MetalStorage),
+    #[cfg(feature = "rocm")]
+    Rocm(crate::RocmStorage),
     #[cfg(feature = "vulkan")]
     Vulkan(crate::VulkanStorage),
 }
@@ -32,6 +34,11 @@ impl Storage {
                 let storage = storage.try_clone(layout)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.try_clone(layout)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
                 let storage = storage.try_clone(layout)?;
@@ -45,6 +52,8 @@ impl Storage {
             Self::Cpu(_) => Device::Cpu,
             Self::Cuda(storage) => Device::Cuda(storage.device().clone()),
             Self::Metal(storage) => Device::Metal(storage.device().clone()),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => Device::Rocm(storage.device().clone()),
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => Device::Vulkan(storage.device().clone()),
         }
@@ -55,6 +64,8 @@ impl Storage {
             Self::Cpu(storage) => storage.dtype(),
             Self::Cuda(storage) => storage.dtype(),
             Self::Metal(storage) => storage.dtype(),
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => storage.dtype(),
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => storage.dtype(),
         }
@@ -95,6 +106,8 @@ impl Storage {
             Storage::Cpu(storage) => storage.const_set(v, l),
             Storage::Cuda(storage) => storage.const_set(v, l),
             Storage::Metal(storage) => storage.const_set(v, l),
+            #[cfg(feature = "rocm")]
+            Storage::Rocm(storage) => storage.const_set(v, l),
             #[cfg(feature = "vulkan")]
             Storage::Vulkan(storage) => storage.const_set(v, l),
         }
@@ -113,6 +126,11 @@ impl Storage {
             Self::Metal(storage) => {
                 let storage = storage.affine(layout, mul, add)?;
                 Ok(Self::Metal(storage))
+            }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.affine(layout, mul, add)?;
+                Ok(Self::Rocm(storage))
             }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
@@ -136,6 +154,11 @@ impl Storage {
                 let storage = storage.powf(layout, alpha)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.powf(layout, alpha)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
                 let storage = storage.powf(layout, alpha)?;
@@ -157,6 +180,11 @@ impl Storage {
             Self::Metal(storage) => {
                 let storage = storage.elu(layout, alpha)?;
                 Ok(Self::Metal(storage))
+            }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.elu(layout, alpha)?;
+                Ok(Self::Rocm(storage))
             }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
@@ -187,6 +215,11 @@ impl Storage {
             (Self::Metal(lhs), Self::Metal(rhs)) => {
                 let storage = lhs.cmp(op, rhs, lhs_layout, rhs_layout)?;
                 Ok(Self::Metal(storage))
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(lhs), Self::Rocm(rhs)) => {
+                let storage = lhs.cmp(op, rhs, lhs_layout, rhs_layout)?;
+                Ok(Self::Rocm(storage))
             }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(lhs), Self::Vulkan(rhs)) => {
@@ -220,6 +253,11 @@ impl Storage {
                 let storage = storage.reduce_op(op, layout, s)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.reduce_op(op, layout, s)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
                 let storage = storage.reduce_op(op, layout, s)?;
@@ -242,6 +280,11 @@ impl Storage {
                 let storage = storage.to_dtype(layout, dtype)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.to_dtype(layout, dtype)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
                 let storage = storage.to_dtype(layout, dtype)?;
@@ -263,6 +306,11 @@ impl Storage {
             Self::Metal(storage) => {
                 let (storage, shape) = c.metal_fwd(storage, l)?;
                 Ok((Self::Metal(storage), shape))
+            }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let (storage, shape) = c.rocm_fwd(storage, l)?;
+                Ok((Self::Rocm(storage), shape))
             }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
@@ -292,6 +340,11 @@ impl Storage {
             (Self::Metal(s1), Self::Metal(s2)) => {
                 let (s, shape) = c.metal_fwd(s1, l1, s2, l2)?;
                 Ok((Self::Metal(s), shape))
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(s1), Self::Rocm(s2)) => {
+                let (s, shape) = c.rocm_fwd(s1, l1, s2, l2)?;
+                Ok((Self::Rocm(s), shape))
             }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(s1), Self::Vulkan(s2)) => {
@@ -325,6 +378,11 @@ impl Storage {
             (Self::Metal(s1), Self::Metal(s2), Self::Metal(s3)) => {
                 let (s, shape) = c.metal_fwd(s1, l1, s2, l2, s3, l3)?;
                 Ok((Self::Metal(s), shape))
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(s1), Self::Rocm(s2), Self::Rocm(s3)) => {
+                let (s, shape) = c.rocm_fwd(s1, l1, s2, l2, s3, l3)?;
+                Ok((Self::Rocm(s), shape))
             }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(s1), Self::Vulkan(s2), Self::Vulkan(s3)) => {
@@ -378,6 +436,8 @@ impl Storage {
             Storage::Cpu(dst) => inplace_dispatch!(dst, Cpu, cpu_fwd, cpu_fwd_aliased),
             Storage::Cuda(dst) => inplace_dispatch!(dst, Cuda, cuda_fwd, cuda_fwd_aliased),
             Storage::Metal(dst) => inplace_dispatch!(dst, Metal, metal_fwd, metal_fwd_aliased),
+            #[cfg(feature = "rocm")]
+            Storage::Rocm(dst) => inplace_dispatch!(dst, Rocm, rocm_fwd, rocm_fwd_aliased),
             #[cfg(feature = "vulkan")]
             Storage::Vulkan(dst) => inplace_dispatch!(dst, Vulkan, vulkan_fwd, vulkan_fwd_aliased),
         }
@@ -396,6 +456,11 @@ impl Storage {
             Self::Metal(storage) => {
                 let storage = storage.unary_impl::<B>(layout)?;
                 Ok(Self::Metal(storage))
+            }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.unary_impl::<B>(layout)?;
+                Ok(Self::Rocm(storage))
             }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
@@ -425,6 +490,11 @@ impl Storage {
             (Self::Metal(lhs), Self::Metal(rhs)) => {
                 let storage = lhs.binary_impl::<B>(rhs, lhs_layout, rhs_layout)?;
                 Ok(Self::Metal(storage))
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(lhs), Self::Rocm(rhs)) => {
+                let storage = lhs.binary_impl::<B>(rhs, lhs_layout, rhs_layout)?;
+                Ok(Self::Rocm(storage))
             }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(lhs), Self::Vulkan(rhs)) => {
@@ -466,6 +536,11 @@ impl Storage {
                 let s = inp.conv1d(l, kernel, kernel_l, params)?;
                 Ok(Self::Metal(s))
             }
+            #[cfg(feature = "rocm")]
+            (Storage::Rocm(inp), Storage::Rocm(kernel)) => {
+                let s = inp.conv1d(l, kernel, kernel_l, params)?;
+                Ok(Self::Rocm(s))
+            }
             #[cfg(feature = "vulkan")]
             (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => {
                 let s = inp.conv1d(l, kernel, kernel_l, params)?;
@@ -501,6 +576,11 @@ impl Storage {
             (Storage::Metal(inp), Storage::Metal(kernel)) => {
                 let s = inp.conv_transpose1d(l, kernel, kernel_l, params)?;
                 Ok(Self::Metal(s))
+            }
+            #[cfg(feature = "rocm")]
+            (Storage::Rocm(inp), Storage::Rocm(kernel)) => {
+                let s = inp.conv_transpose1d(l, kernel, kernel_l, params)?;
+                Ok(Self::Rocm(s))
             }
             #[cfg(feature = "vulkan")]
             (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => {
@@ -538,6 +618,11 @@ impl Storage {
                 let s = inp.conv2d(l, kernel, kernel_l, params)?;
                 Ok(Self::Metal(s))
             }
+            #[cfg(feature = "rocm")]
+            (Storage::Rocm(inp), Storage::Rocm(kernel)) => {
+                let s = inp.conv2d(l, kernel, kernel_l, params)?;
+                Ok(Self::Rocm(s))
+            }
             #[cfg(feature = "vulkan")]
             (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => {
                 let s = inp.conv2d(l, kernel, kernel_l, params)?;
@@ -574,6 +659,11 @@ impl Storage {
                 let s = inp.conv_transpose2d(l, kernel, kernel_l, params)?;
                 Ok(Self::Metal(s))
             }
+            #[cfg(feature = "rocm")]
+            (Storage::Rocm(inp), Storage::Rocm(kernel)) => {
+                let s = inp.conv_transpose2d(l, kernel, kernel_l, params)?;
+                Ok(Self::Rocm(s))
+            }
             #[cfg(feature = "vulkan")]
             (Storage::Vulkan(inp), Storage::Vulkan(kernel)) => {
                 let s = inp.conv_transpose2d(l, kernel, kernel_l, params)?;
@@ -607,6 +697,11 @@ impl Storage {
                 let storage = storage.avg_pool2d(layout, kernel_size, stride)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.avg_pool2d(layout, kernel_size, stride)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
                 let storage = storage.avg_pool2d(layout, kernel_size, stride)?;
@@ -634,6 +729,11 @@ impl Storage {
                 let storage = storage.max_pool2d(layout, kernel_size, stride)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.max_pool2d(layout, kernel_size, stride)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
                 let storage = storage.max_pool2d(layout, kernel_size, stride)?;
@@ -656,6 +756,11 @@ impl Storage {
                 let storage = storage.upsample_nearest1d(layout, sz)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.upsample_nearest1d(layout, sz)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
                 let storage = storage.upsample_nearest1d(layout, sz)?;
@@ -677,6 +782,11 @@ impl Storage {
             Self::Metal(storage) => {
                 let storage = storage.upsample_nearest2d(layout, h, w)?;
                 Ok(Self::Metal(storage))
+            }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage = storage.upsample_nearest2d(layout, h, w)?;
+                Ok(Self::Rocm(storage))
             }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
@@ -711,6 +821,12 @@ impl Storage {
                     storage.upsample_bilinear2d(layout, h, w, align_corners, scale_h, scale_w)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Self::Rocm(storage) => {
+                let storage =
+                    storage.upsample_bilinear2d(layout, h, w, align_corners, scale_h, scale_w)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Self::Vulkan(storage) => {
                 let storage =
@@ -743,6 +859,11 @@ impl Storage {
             (Self::Metal(cond), Self::Metal(t), Self::Metal(f)) => {
                 let storage = cond.where_cond(layout, t, layout_t, f, layout_f)?;
                 Ok(Self::Metal(storage))
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(cond), Self::Rocm(t), Self::Rocm(f)) => {
+                let storage = cond.where_cond(layout, t, layout_t, f, layout_f)?;
+                Ok(Self::Rocm(storage))
             }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(cond), Self::Vulkan(t), Self::Vulkan(f)) => {
@@ -779,6 +900,11 @@ impl Storage {
                 let storage = s.gather(l, indexes, indexes_l, d)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(s), Self::Rocm(indexes)) => {
+                let storage = s.gather(l, indexes, indexes_l, d)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(s), Self::Vulkan(indexes)) => {
                 let storage = s.gather(l, indexes, indexes_l, d)?;
@@ -809,6 +935,10 @@ impl Storage {
             (Self::Metal(s), Self::Metal(indexes), Self::Metal(source)) => {
                 s.scatter_set(l, indexes, indexes_l, source, source_l, d)?;
             }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(s), Self::Rocm(indexes), Self::Rocm(source)) => {
+                s.scatter_set(l, indexes, indexes_l, source, source_l, d)?;
+            }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(s), Self::Vulkan(indexes), Self::Vulkan(source)) => {
                 s.scatter_set(l, indexes, indexes_l, source, source_l, d)?;
@@ -837,6 +967,10 @@ impl Storage {
                 s.scatter_add_set(l, indexes, indexes_l, source, source_l, d)?;
             }
             (Self::Metal(s), Self::Metal(indexes), Self::Metal(source)) => {
+                s.scatter_add_set(l, indexes, indexes_l, source, source_l, d)?;
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(s), Self::Rocm(indexes), Self::Rocm(source)) => {
                 s.scatter_add_set(l, indexes, indexes_l, source, source_l, d)?;
             }
             #[cfg(feature = "vulkan")]
@@ -872,6 +1006,11 @@ impl Storage {
                 let storage = s.index_add(l, indexes, indexes_l, source, source_l, d)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(s), Self::Rocm(indexes), Self::Rocm(source)) => {
+                let storage = s.index_add(l, indexes, indexes_l, source, source_l, d)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(s), Self::Vulkan(indexes), Self::Vulkan(source)) => {
                 let storage = s.index_add(l, indexes, indexes_l, source, source_l, d)?;
@@ -901,6 +1040,11 @@ impl Storage {
             (Self::Metal(lhs), Self::Metal(rhs)) => {
                 let storage = lhs.index_select(rhs, lhs_l, rhs_l, d)?;
                 Ok(Self::Metal(storage))
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(lhs), Self::Rocm(rhs)) => {
+                let storage = lhs.index_select(rhs, lhs_l, rhs_l, d)?;
+                Ok(Self::Rocm(storage))
             }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(lhs), Self::Vulkan(rhs)) => {
@@ -946,6 +1090,11 @@ impl Storage {
                 let storage = lhs.matmul(rhs, bmnk, lhs_layout, rhs_layout)?;
                 Ok(Self::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(lhs), Self::Rocm(rhs)) => {
+                let storage = lhs.matmul(rhs, bmnk, lhs_layout, rhs_layout)?;
+                Ok(Self::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(lhs), Self::Vulkan(rhs)) => {
                 let storage = lhs.matmul(rhs, bmnk, lhs_layout, rhs_layout)?;
@@ -973,6 +1122,8 @@ impl Storage {
             (Self::Metal(src), Self::Metal(dst)) => {
                 Ok(src.copy_strided_src(dst, dst_offset, src_l)?)
             }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(src), Self::Rocm(dst)) => Ok(src.copy_strided_src(dst, dst_offset, src_l)?),
             #[cfg(feature = "vulkan")]
             (Self::Vulkan(src), Self::Vulkan(dst)) => {
                 Ok(src.copy_strided_src(dst, dst_offset, src_l)?)
@@ -1003,6 +1154,10 @@ impl Storage {
                 Ok(src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o)?)
             }
             (Self::Metal(src), Self::Metal(dst)) => {
+                Ok(src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o)?)
+            }
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(src), Self::Rocm(dst)) => {
                 Ok(src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o)?)
             }
             #[cfg(feature = "vulkan")]

@@ -193,6 +193,10 @@ impl Tensor {
         if groups == 1 {
             self.conv1d_single_group(kernel, &params)
         } else {
+            #[cfg(feature = "rocm")]
+            if let Some(y) = crate::rocm_backend::fused::depthwise(self, kernel, &params)? {
+                return Ok(y);
+            }
             #[cfg(feature = "cuda")]
             if let Some(y) = crate::cuda_backend::fused::depthwise(self, kernel, &params)? {
                 return Ok(y);

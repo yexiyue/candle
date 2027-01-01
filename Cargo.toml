@@ -11,6 +11,7 @@ members = [
     "tensor-tools",
 ]
 exclude = [
+    "rocm/hip-sys", "rocm/hip-runtime", "rocm/kernels",
     "candle-book",
     "candle-flash-attn",
     "candle-flash-attn-v3",

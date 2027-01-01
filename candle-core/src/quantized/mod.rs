@@ -1,3 +1,5 @@
+#[cfg(feature = "rocm")]
+pub mod rocm;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 use crate::{
@@ -82,6 +84,11 @@ impl Device {
                 let storage = metal::QMetalStorage::zeros(metal, elem_count, dtype)?;
                 Ok(QStorage::Metal(storage))
             }
+            #[cfg(feature = "rocm")]
+            Device::Rocm(rocm) => {
+                let storage = rocm::QRocmStorage::zeros(rocm, elem_count, dtype)?;
+                Ok(QStorage::Rocm(storage))
+            }
             #[cfg(feature = "vulkan")]
             Device::Vulkan(vulkan) => {
                 let storage = vulkan::QVulkanStorage::zeros(vulkan, elem_count, dtype)?;
@@ -95,9 +102,16 @@ impl Device {
     }
 }
 
+// Keep the existing inline Vulkan and Metal storage ABI when adding ROCm.
+#[cfg_attr(
+    all(feature = "rocm", feature = "vulkan"),
+    allow(clippy::large_enum_variant)
+)]
 pub enum QStorage {
     Cpu(Box<dyn QuantizedType>),
     Metal(metal::QMetalStorage),
+    #[cfg(feature = "rocm")]
+    Rocm(rocm::QRocmStorage),
     #[cfg(feature = "vulkan")]
     Vulkan(vulkan::QVulkanStorage),
     Cuda(cuda::QCudaStorage),
@@ -108,6 +122,8 @@ impl QStorage {
         let data: &[u8] = &data;
         match device {
             Device::Cpu => Ok(Self::Cpu(dtype.from_data(Cow::Borrowed(data)))),
+            #[cfg(feature = "rocm")]
+            Device::Rocm(d) => rocm::load_quantized(d, dtype, data),
             #[cfg(feature = "vulkan")]
             Device::Vulkan(d) => vulkan::load_quantized(d, dtype, data),
             Device::Metal(d) => match dtype {
@@ -151,6 +167,8 @@ impl QStorage {
         match self {
             QStorage::Cpu(storage) => storage.block_size(),
             QStorage::Metal(storage) => storage.dtype().block_size(),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(storage) => storage.dtype().block_size(),
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(storage) => storage.dtype().block_size(),
             QStorage::Cuda(storage) => storage.dtype().block_size(),
@@ -161,6 +179,8 @@ impl QStorage {
         match self {
             QStorage::Cpu(storage) => storage.dtype(),
             QStorage::Metal(storage) => storage.dtype(),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(storage) => storage.dtype(),
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(storage) => storage.dtype(),
             QStorage::Cuda(storage) => storage.dtype(),
@@ -171,6 +191,8 @@ impl QStorage {
         match self {
             QStorage::Cpu(_storage) => Device::Cpu,
             QStorage::Metal(storage) => Device::Metal(storage.device().clone()),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(storage) => Device::Rocm(storage.device().clone()),
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(storage) => Device::Vulkan(storage.device().clone()),
             QStorage::Cuda(storage) => Device::Cuda(storage.device().clone()),
@@ -181,6 +203,8 @@ impl QStorage {
         match self {
             QStorage::Cpu(storage) => storage.storage_size_in_bytes(),
             QStorage::Metal(storage) => storage.storage_size_in_bytes(),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(storage) => storage.storage_size_in_bytes(),
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(storage) => storage.storage_size_in_bytes(),
             QStorage::Cuda(storage) => storage.storage_size_in_bytes(),
@@ -193,6 +217,8 @@ impl QStorage {
                 storage.from_float(src.as_slice::<f32>()?);
             }
             (QStorage::Metal(storage), Storage::Metal(src)) => storage.quantize(src)?,
+            #[cfg(feature = "rocm")]
+            (QStorage::Rocm(storage), Storage::Rocm(src)) => storage.quantize(src)?,
             #[cfg(feature = "vulkan")]
             (QStorage::Vulkan(storage), Storage::Vulkan(src)) => storage.quantize(src)?,
             (QStorage::Cuda(storage), Storage::Cuda(src)) => storage.quantize(src)?,
@@ -214,6 +240,10 @@ impl QStorage {
             (QStorage::Metal(storage), Storage::Metal(src)) => {
                 storage.quantize_imatrix(src, imatrix_weights, n_per_row)?
             }
+            #[cfg(feature = "rocm")]
+            (QStorage::Rocm(storage), Storage::Rocm(src)) => {
+                storage.quantize_imatrix(src, imatrix_weights, n_per_row)?
+            }
             #[cfg(feature = "vulkan")]
             (QStorage::Vulkan(storage), Storage::Vulkan(src)) => {
                 storage.quantize_imatrix(src, imatrix_weights, n_per_row)?
@@ -232,6 +262,8 @@ impl QStorage {
                 storage.from_float(src.as_slice::<f32>()?);
             }
             (QStorage::Metal(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
+            #[cfg(feature = "rocm")]
+            (QStorage::Rocm(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
             #[cfg(feature = "vulkan")]
             (QStorage::Vulkan(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
             (QStorage::Cuda(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
@@ -253,6 +285,10 @@ impl QStorage {
             (QStorage::Metal(storage), Storage::Cpu(src)) => {
                 storage.quantize_imatrix_onto(src, imatrix_weights, n_per_row)?
             }
+            #[cfg(feature = "rocm")]
+            (QStorage::Rocm(storage), Storage::Cpu(src)) => {
+                storage.quantize_imatrix_onto(src, imatrix_weights, n_per_row)?
+            }
             #[cfg(feature = "vulkan")]
             (QStorage::Vulkan(storage), Storage::Cpu(src)) => {
                 storage.quantize_imatrix_onto(src, imatrix_weights, n_per_row)?
@@ -269,6 +305,8 @@ impl QStorage {
         match self {
             QStorage::Cpu(storage) => Ok(Storage::Cpu(storage.dequantize(elem_count)?)),
             QStorage::Metal(storage) => Ok(Storage::Metal(storage.dequantize(elem_count)?)),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(storage) => Ok(Storage::Rocm(storage.dequantize(elem_count)?)),
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(storage) => Ok(Storage::Vulkan(storage.dequantize(elem_count)?)),
             QStorage::Cuda(storage) => Ok(Storage::Cuda(storage.dequantize(elem_count)?)),
@@ -285,6 +323,8 @@ impl QStorage {
             }
             QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
             QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(storage) => Ok(Cow::from(storage.data()?)),
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(storage) => Ok(Cow::from(storage.data()?)),
         }
@@ -293,6 +333,10 @@ impl QStorage {
     pub fn device_ptr(&self) -> Result<*const u8> {
         match self {
             QStorage::Cuda(storage) => storage.device_ptr(),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(_) => {
+                crate::bail!("operation unavailable for Rocm quantized storage")
+            }
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(_) => {
                 crate::bail!("operation unavailable for Vulkan quantized storage")
@@ -313,6 +357,10 @@ impl QStorage {
     )> {
         match self {
             QStorage::Cuda(storage) => storage.device_ptr_with_guard(stream),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(_) => {
+                crate::bail!("operation unavailable for Rocm quantized storage")
+            }
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(_) => {
                 crate::bail!("operation unavailable for Vulkan quantized storage")
@@ -743,6 +791,13 @@ impl QTensor {
         // In the CUDA case, we have a specialized kernel as this can be useful for volta
         // architectures. https://github.com/huggingface/candle/issues/2136
         match &self.storage {
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(s) => {
+                let storage = Storage::Rocm(s.dequantize_f16(self.shape.elem_count())?);
+                let none = crate::op::BackpropOp::none();
+                crate::tensor::from_storage(storage, self.shape.clone(), none, false)
+                    .to_device(device)
+            }
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(s) => {
                 let storage = Storage::Vulkan(s.dequantize_f16(self.shape.elem_count())?);
@@ -790,6 +845,13 @@ impl QTensor {
                 }
                 _ => unreachable!("ids were moved to the QTensor device"),
             },
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(storage) => match &*ids.storage() {
+                Storage::Rocm(ids_storage) => {
+                    Storage::Rocm(storage.embedding(rows, hidden, ids_storage, ids.layout())?)
+                }
+                _ => unreachable!("ids were moved to the QTensor device"),
+            },
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(storage) => match &*ids.storage() {
                 Storage::Vulkan(ids_storage) => {
@@ -818,6 +880,8 @@ impl QTensor {
 
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
         match &self.storage {
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(_) => crate::bail!("ROCm MoE unavailable"),
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(weights) => {
                 if !x.device().same_device(&self.device())
@@ -873,6 +937,10 @@ impl QTensor {
     pub fn device_ptr(&self) -> Result<*const u8> {
         match &self.storage {
             QStorage::Cuda(storage) => storage.device_ptr(),
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(_) => {
+                crate::bail!("operation unavailable for Rocm quantized storage")
+            }
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(_) => {
                 crate::bail!("operation unavailable for Vulkan quantized storage")
@@ -1284,6 +1352,8 @@ impl crate::CustomOp1 for QTensor {
         #[allow(clippy::infallible_destructuring_match)]
         let self_storage = match &self.storage {
             QStorage::Cpu(storage) => storage,
+            #[cfg(feature = "rocm")]
+            QStorage::Rocm(_) => crate::bail!("expected CPU storage"),
             #[cfg(feature = "vulkan")]
             QStorage::Vulkan(_) => crate::bail!("expected CPU storage"),
             QStorage::Metal(_) | QStorage::Cuda(_) => crate::bail!("Invalid storage"),
@@ -1348,6 +1418,18 @@ impl crate::CustomOp1 for QTensor {
         }
     }
 
+    #[cfg(feature = "rocm")]
+    fn rocm_fwd(
+        &self,
+        storage: &crate::RocmStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::RocmStorage, Shape)> {
+        match &self.storage {
+            QStorage::Rocm(rocm) => rocm.fwd(&self.shape, storage, layout),
+            QStorage::Cpu(_) => crate::bail!("move weights to ROCm first"),
+            _ => crate::bail!("Cannot call rocm matmul on a {:?} QTensor", self.device()),
+        }
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,

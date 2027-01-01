@@ -1,6 +1,8 @@
 use crate::layout::LayoutRelation;
 use crate::op::{BackpropOp, Op};
 use crate::tensor::from_storage;
+#[cfg(feature = "rocm")]
+use crate::RocmStorage;
 #[cfg(feature = "vulkan")]
 use crate::{
     backend::{BackendDevice, BackendStorage},
@@ -38,6 +40,11 @@ pub trait CustomOp1 {
         ))
     }
 
+    #[cfg(feature = "rocm")]
+    #[allow(unused_variables)]
+    fn rocm_fwd(&self, storage: &RocmStorage, layout: &Layout) -> Result<(RocmStorage, Shape)> {
+        crate::bail!("missing ROCm implementation for {}", self.name())
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -97,6 +104,17 @@ pub trait CustomOp2 {
         ))
     }
 
+    #[cfg(feature = "rocm")]
+    #[allow(unused_variables)]
+    fn rocm_fwd(
+        &self,
+        s1: &RocmStorage,
+        l1: &Layout,
+        s2: &RocmStorage,
+        l2: &Layout,
+    ) -> Result<(RocmStorage, Shape)> {
+        crate::bail!("missing ROCm implementation for {}", self.name())
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -168,6 +186,19 @@ pub trait CustomOp3 {
         ))
     }
 
+    #[cfg(feature = "rocm")]
+    #[allow(unused_variables)]
+    fn rocm_fwd(
+        &self,
+        s1: &RocmStorage,
+        l1: &Layout,
+        s2: &RocmStorage,
+        l2: &Layout,
+        s3: &RocmStorage,
+        l3: &Layout,
+    ) -> Result<(RocmStorage, Shape)> {
+        crate::bail!("missing ROCm implementation for {}", self.name())
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -316,6 +347,11 @@ pub trait InplaceOp1 {
         ))
     }
 
+    #[cfg(feature = "rocm")]
+    #[allow(unused_variables)]
+    fn rocm_fwd(&self, storage: &mut RocmStorage, layout: &Layout) -> Result<()> {
+        crate::bail!("missing ROCm implementation for {}", self.name())
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(&self, storage: &mut VulkanStorage, layout: &Layout) -> Result<()> {
         let mut cpu = storage.to_cpu_storage()?;
@@ -385,6 +421,16 @@ pub trait InplaceOpN<const N: usize> {
         bail!("no metal implementation for {}", self.name())
     }
 
+    #[cfg(feature = "rocm")]
+    #[allow(unused_variables)]
+    fn rocm_fwd(
+        &self,
+        dst: &mut RocmStorage,
+        dst_l: &Layout,
+        srcs: [(&RocmStorage, &Layout); N],
+    ) -> Result<()> {
+        crate::bail!("missing ROCm implementation for {}", self.name())
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -406,6 +452,16 @@ pub trait InplaceOpN<const N: usize> {
         bail!("no aliased metal implementation for {}", self.name())
     }
 
+    #[cfg(feature = "rocm")]
+    #[allow(unused_variables)]
+    fn rocm_fwd_aliased(
+        &self,
+        dst: &mut RocmStorage,
+        dst_l: &Layout,
+        srcs: [(Src<'_, RocmStorage>, &Layout); N],
+    ) -> Result<()> {
+        crate::bail!("missing ROCm implementation for {}", self.name())
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd_aliased(
         &self,
@@ -501,6 +557,8 @@ impl<C: InplaceOp1> InplaceOpN<0> for C {
     forward_op1!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op1!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op1!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    #[cfg(feature = "rocm")]
+    forward_op1!(rocm_fwd, rocm_fwd_aliased, RocmStorage);
     #[cfg(feature = "vulkan")]
     forward_op1!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
@@ -542,6 +600,8 @@ impl<C: InplaceOp2> InplaceOpN<1> for C {
     forward_op2!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op2!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op2!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    #[cfg(feature = "rocm")]
+    forward_op2!(rocm_fwd, rocm_fwd_aliased, RocmStorage);
     #[cfg(feature = "vulkan")]
     forward_op2!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
@@ -584,6 +644,17 @@ pub trait InplaceOp2 {
         ))
     }
 
+    #[cfg(feature = "rocm")]
+    #[allow(unused_variables)]
+    fn rocm_fwd(
+        &self,
+        s1: &mut RocmStorage,
+        l1: &Layout,
+        s2: &RocmStorage,
+        l2: &Layout,
+    ) -> Result<()> {
+        crate::bail!("missing ROCm implementation for {}", self.name())
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -638,6 +709,8 @@ impl<C: InplaceOp3> InplaceOpN<2> for C {
     forward_op3!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op3!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op3!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    #[cfg(feature = "rocm")]
+    forward_op3!(rocm_fwd, rocm_fwd_aliased, RocmStorage);
     #[cfg(feature = "vulkan")]
     forward_op3!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
@@ -689,6 +762,19 @@ pub trait InplaceOp3 {
         ))
     }
 
+    #[cfg(feature = "rocm")]
+    #[allow(unused_variables)]
+    fn rocm_fwd(
+        &self,
+        s1: &mut RocmStorage,
+        l1: &Layout,
+        s2: &RocmStorage,
+        l2: &Layout,
+        s3: &RocmStorage,
+        l3: &Layout,
+    ) -> Result<()> {
+        crate::bail!("missing ROCm implementation for {}", self.name())
+    }
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,

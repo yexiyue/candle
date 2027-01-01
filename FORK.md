@@ -164,3 +164,11 @@ performance separately before drawing conclusions about this release.
 
 Once the optimizations are upstream or no longer needed, remove the four
 Candle overrides from each workspace root and refresh its lockfile.
+
+## Experimental ROCm inference
+
+Local addition based on Qntology 70bb874, with no upstream PR. See
+[ROCm build and qualification](rocm/README.md). The optional feature uses the
+existing Candle device, storage, quantized and NN interfaces. CUDA and HIP
+share the four scalar inference functions in `candle-kernels/src/tts.cuh`.
+No Vulkan runtime, calibration policy or shader cache is used by this backend.

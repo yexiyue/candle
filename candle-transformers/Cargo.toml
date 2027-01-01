@@ -26,6 +26,7 @@ serde_plain = { workspace = true }
 tracing = { workspace = true }
 
 [features]
+rocm = ["candle/rocm", "candle-nn/rocm"]
 vulkan = ["candle/vulkan", "candle-nn/vulkan"]
 default = []
 accelerate = ["dep:accelerate-src", "candle/accelerate", "candle-nn/accelerate"]

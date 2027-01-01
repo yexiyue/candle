@@ -20,6 +20,9 @@ impl std::fmt::Debug for Error {
 /// Main library error type.
 #[derive(thiserror::Error)]
 pub enum Error {
+    #[cfg(feature = "rocm")]
+    #[error("ROCm: {0}")]
+    Rocm(Box<crate::rocm_backend::RocmError>),
     // === DType Errors ===
     #[error("{msg}, expected: {expected:?}, got: {got:?}")]
     UnexpectedDType {

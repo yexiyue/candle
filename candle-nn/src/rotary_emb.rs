@@ -246,6 +246,29 @@ impl candle::CustomOp3 for RotaryEmbI {
     }
 
     // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    // Adapted from Qntology 70bb874 (rocm/NOTICE).
+    #[cfg(feature = "rocm")]
+    #[allow(clippy::too_many_arguments)]
+    fn rocm_fwd(
+        &self,
+        s1: &candle::RocmStorage,
+        l1: &Layout,
+        s2: &candle::RocmStorage,
+        l2: &Layout,
+        s3: &candle::RocmStorage,
+        l3: &Layout,
+    ) -> Result<(candle::RocmStorage, Shape)> {
+        let out = s1.rope(
+            l1,
+            s2,
+            l2,
+            s3,
+            l3,
+            candle::rocm_backend::RopeKind::Interleaved,
+        )?;
+        Ok((out, l1.shape().clone()))
+    }
+
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -580,6 +603,22 @@ impl candle::CustomOp3 for RotaryEmb {
     }
 
     // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    // Adapted from Qntology 70bb874 (rocm/NOTICE).
+    #[cfg(feature = "rocm")]
+    #[allow(clippy::too_many_arguments)]
+    fn rocm_fwd(
+        &self,
+        s1: &candle::RocmStorage,
+        l1: &Layout,
+        s2: &candle::RocmStorage,
+        l2: &Layout,
+        s3: &candle::RocmStorage,
+        l3: &Layout,
+    ) -> Result<(candle::RocmStorage, Shape)> {
+        let out = s1.rope(l1, s2, l2, s3, l3, candle::rocm_backend::RopeKind::Halves)?;
+        Ok((out, l1.shape().clone()))
+    }
+
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -883,6 +922,22 @@ impl candle::CustomOp3 for RotaryEmbThd {
     }
 
     // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    // Adapted from Qntology 70bb874 (rocm/NOTICE).
+    #[cfg(feature = "rocm")]
+    #[allow(clippy::too_many_arguments)]
+    fn rocm_fwd(
+        &self,
+        s1: &candle::RocmStorage,
+        l1: &Layout,
+        s2: &candle::RocmStorage,
+        l2: &Layout,
+        s3: &candle::RocmStorage,
+        l3: &Layout,
+    ) -> Result<(candle::RocmStorage, Shape)> {
+        let out = s1.rope(l1, s2, l2, s3, l3, candle::rocm_backend::RopeKind::Thd)?;
+        Ok((out, l1.shape().clone()))
+    }
+
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,

@@ -78,6 +78,10 @@ impl Module for Snake {
         if self.params.dim(1)? != c {
             candle::bail!("Snake channel mismatch")
         }
+        #[cfg(feature = "rocm")]
+        if let Some(y) = candle::rocm_backend::fused::snake(x, &self.params)? {
+            return Ok(y);
+        }
         #[cfg(feature = "cuda")]
         if let Some(y) = candle::cuda_backend::fused::snake(x, &self.params)? {
             return Ok(y);
@@ -148,6 +152,10 @@ impl RotaryTable {
             candle::bail!("rotary table does not cover input")
         }
         let table = self.0.narrow(0, offset, t)?;
+        #[cfg(feature = "rocm")]
+        if let Some(y) = candle::rocm_backend::fused::rotate_split(x, &table)? {
+            return Ok(y);
+        }
         #[cfg(feature = "cuda")]
         if let Some(y) = candle::cuda_backend::fused::rotate_split(x, &table)? {
             return Ok(y);

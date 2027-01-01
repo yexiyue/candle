@@ -48,6 +48,10 @@ pub fn silu(xs: &Tensor) -> Result<Tensor> {
 }
 
 pub fn swiglu(xs: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "rocm")]
+    if let Some(y) = candle::rocm_backend::fused::swiglu(xs)? {
+        return Ok(y);
+    }
     #[cfg(feature = "cuda")]
     if let Some(y) = candle::cuda_backend::fused::swiglu(xs)? {
         return Ok(y);
@@ -234,6 +238,16 @@ impl candle::CustomOp1 for Sigmoid {
     }
 
     // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    // Adapted from Qntology 70bb874 (rocm/NOTICE).
+    #[cfg(feature = "rocm")]
+    fn rocm_fwd(
+        &self,
+        storage: &candle::RocmStorage,
+        layout: &Layout,
+    ) -> Result<(candle::RocmStorage, Shape)> {
+        Ok((storage.sigmoid(layout)?, layout.shape().clone()))
+    }
+
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -469,6 +483,16 @@ impl candle::CustomOp1 for SoftmaxLastDim {
     }
 
     // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    // Adapted from Qntology 70bb874 (rocm/NOTICE).
+    #[cfg(feature = "rocm")]
+    fn rocm_fwd(
+        &self,
+        storage: &candle::RocmStorage,
+        layout: &Layout,
+    ) -> Result<(candle::RocmStorage, Shape)> {
+        Ok((storage.softmax_last_dim(layout)?, layout.shape().clone()))
+    }
+
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -719,6 +743,18 @@ impl candle::CustomOp2 for RmsNorm {
     }
 
     // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    // Adapted from Qntology 70bb874 (rocm/NOTICE).
+    #[cfg(feature = "rocm")]
+    fn rocm_fwd(
+        &self,
+        s1: &candle::RocmStorage,
+        l1: &Layout,
+        s2: &candle::RocmStorage,
+        l2: &Layout,
+    ) -> Result<(candle::RocmStorage, Shape)> {
+        Ok((s1.rms_norm(l1, s2, l2, self.eps)?, l1.shape().clone()))
+    }
+
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -1013,6 +1049,24 @@ impl candle::CustomOp3 for LayerNorm {
     }
 
     // Vulkan path adapted from Qntology and rexlunae (Apache-2.0).
+    // Adapted from Qntology 70bb874 (rocm/NOTICE).
+    #[cfg(feature = "rocm")]
+    #[allow(clippy::too_many_arguments)]
+    fn rocm_fwd(
+        &self,
+        s1: &candle::RocmStorage,
+        l1: &Layout,
+        s2: &candle::RocmStorage,
+        l2: &Layout,
+        s3: &candle::RocmStorage,
+        l3: &Layout,
+    ) -> Result<(candle::RocmStorage, Shape)> {
+        Ok((
+            s1.layer_norm(l1, s2, l2, s3, l3, self.eps)?,
+            l1.shape().clone(),
+        ))
+    }
+
     #[cfg(feature = "vulkan")]
     fn vulkan_fwd(
         &self,
@@ -1504,6 +1558,13 @@ pub fn sdpa(
     scale: f32,
     softcapping: f32,
 ) -> Result<Tensor> {
+    #[cfg(feature = "rocm")]
+    if q.device().is_rocm() {
+        if softcapping != 1. {
+            candle::bail!("ROCm SDPA does not support softcapping")
+        }
+        return candle::rocm_backend::fused::sdpa(q, k, v, mask, do_causal, scale);
+    }
     #[cfg(feature = "cuda")]
     if q.device().is_cuda() {
         if softcapping != 1. {

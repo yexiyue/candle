@@ -178,7 +178,11 @@ impl<M: Module> ModuleT for M {
     }
 }
 
+#[cfg(feature = "rocm")]
+pub mod rocm_backend;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
+#[cfg(feature = "rocm")]
+pub use rocm_backend::{RocmDevice, RocmStorage};
 #[cfg(feature = "vulkan")]
 pub use vulkan_backend::{VulkanDevice, VulkanStorage};

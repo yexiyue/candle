@@ -123,6 +123,14 @@ fn from_raw_data<T: super::GgmlType + Send + Sync + 'static>(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<super::QTensor> {
+    #[cfg(feature = "rocm")]
+    if let Device::Rocm(d) = device {
+        // GPU upload consumes bytes. Never form a typed slice over unaligned GGUF data.
+        let bytes = raw_data
+            .get(..size_in_bytes)
+            .ok_or_else(|| crate::Error::Msg("truncated Rocm GGML tensor".into()))?;
+        return super::QTensor::new(super::rocm::load_quantized(d, T::DTYPE, bytes)?, dims);
+    }
     #[cfg(feature = "vulkan")]
     if let Device::Vulkan(d) = device {
         // GPU upload consumes bytes. Never form a typed slice over unaligned GGUF data.
@@ -136,6 +144,8 @@ fn from_raw_data<T: super::GgmlType + Send + Sync + 'static>(
     let data = unsafe { std::slice::from_raw_parts(raw_data_ptr as *const T, n_blocks) };
     let data: QStorage = match device {
         Device::Cpu => QStorage::Cpu(Box::new(data.to_vec())),
+        #[cfg(feature = "rocm")]
+        Device::Rocm(_) => unreachable!("handled before typed conversion"),
         #[cfg(feature = "vulkan")]
         Device::Vulkan(_) => unreachable!("handled before typed conversion"),
         Device::Metal(metal) => super::metal::load_quantized(metal, data)?,

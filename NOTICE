@@ -27,3 +27,9 @@ handling, loader and cache policy, device checks and new grouped conv1d
 and conv_transpose1d kernels. No OpenCL or ROCm backend is included.
 The adapted Vulkan material is distributed under Apache-2.0. See
 LICENSE-APACHE for the full license and LICENSE-MIT for original Candle.
+
+Experimental ROCm support
+Includes selected source adapted from Qntology/candle-rocm-vulkan (Apache-2.0)
+and Nu11ified/candle-rocm (MIT, Copyright (c) 2026 Manas).
+See rocm/NOTICE, rocm/LICENSE-* and rocm/README.md for attribution and scope.
+AMD SDKs, runtime libraries and architecture databases are not included.
