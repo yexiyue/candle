@@ -36,6 +36,7 @@ pub const HIP_ERROR_SHARED_OBJECT_INIT_FAILED: hipError_t = 303;
 pub const HIP_ERROR_NOT_FOUND: hipError_t = 500;
 
 /// `hipDeviceAttribute_t` values used by this crate (same in the ROCm 7.2 and 10.1 headers).
+pub const hipDeviceAttributeIntegrated: c_int = 16;
 pub const hipDeviceAttributeMultiprocessorCount: c_int = 63;
 pub const hipDeviceAttributeWarpSize: c_int = 87;
 

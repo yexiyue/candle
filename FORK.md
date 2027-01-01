@@ -167,6 +167,10 @@ Candle overrides from each workspace root and refresh its lockfile.
 
 ## Experimental ROCm inference
 
+The GPU development branch is `feat/gpu-inference`. Windows HIP compilation
+and adapter inventory are separate from Radeon inference qualification.
+
+
 Local addition based on Qntology 70bb874, with no upstream PR. See
 [ROCm build and qualification](rocm/README.md). The optional feature uses the
 existing Candle device, storage, quantized and NN interfaces. CUDA and HIP

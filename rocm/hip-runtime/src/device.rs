@@ -130,6 +130,11 @@ impl HipDevice {
         Ok(v)
     }
 
+    /// HIP's integrated flag, independent of the marketing name.
+    pub fn is_integrated(&self) -> Result<bool> {
+        Ok(self.attribute(hip_runtime::hipDeviceAttributeIntegrated)? != 0)
+    }
+
     /// Wavefront size: 32 on RDNA, 64 on GCN / CDNA.
     pub fn warp_size(&self) -> Result<u32> {
         Ok(self

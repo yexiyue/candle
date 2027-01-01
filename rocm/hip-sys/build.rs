@@ -28,13 +28,14 @@ fn main() {
         println!("cargo:metadata_only=1");
         return;
     }
+    // Keep ordinary Windows paths for clang. Verbatim paths returned by
+    // canonicalize break its HIP include discovery.
     let root =
-        PathBuf::from(env::var_os("ROCM_PATH").expect("ROCM_PATH must point to one HIP SDK"))
-            .canonicalize()
-            .expect("invalid ROCM_PATH");
+        PathBuf::from(env::var_os("ROCM_PATH").expect("ROCM_PATH must point to one HIP SDK"));
+    assert!(root.is_absolute(), "ROCM_PATH must be absolute");
     if let Some(other) = env::var_os("HIP_PATH") {
         assert_eq!(
-            root,
+            root.canonicalize().expect("invalid ROCM_PATH"),
             PathBuf::from(other).canonicalize().unwrap(),
             "mixed HIP SDK roots"
         );

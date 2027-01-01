@@ -321,6 +321,7 @@ pub fn tensile_library_dir() -> Option<std::path::PathBuf> {
     for rel in [
         "../../Tensile/library",
         "library",
+        "rocblas/library",
         "../rocblas/library",
         "../Tensile/library",
     ] {
@@ -329,7 +330,7 @@ pub fn tensile_library_dir() -> Option<std::path::PathBuf> {
             return Some(p);
         }
     }
-    Some(base.join("rocblas").join("library"))
+    None
 }
 
 /// Whether the rocBLAS kernel database has the GEMM kernels of `arch` (processor name, e.g.

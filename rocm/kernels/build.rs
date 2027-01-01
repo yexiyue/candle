@@ -38,6 +38,12 @@ fn main() {
         cmd.env("HIP_PATH", &root)
             .args(["-x", "hip", "--cuda-device-only", "-O3", "-std=c++17"])
             .arg(format!("--rocm-path={}", root.display()));
+        // Core SDK keeps the bitcode under LLVM, outside clang's default
+        // search relative to --rocm-path. Leave legacy SDK discovery intact.
+        let bitcode = root.join("lib/llvm/amdgcn/bitcode");
+        if bitcode.join("ocml.bc").is_file() {
+            cmd.arg(format!("--rocm-device-lib-path={}", bitcode.display()));
+        }
         for arch in targets.split(',') {
             assert!(
                 arch.starts_with("gfx")

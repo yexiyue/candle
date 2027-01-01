@@ -400,7 +400,7 @@ impl RocmDevice {
                     None => ("of an unknown target".to_string(), "<gfx target>".to_string()),
                 };
                 format!(
-                    "cannot load ROCm kernel module {} ({e}); this GPU is {gpu}, the kernels were compiled for [{}] with the {} ROCm toolchain (HIP {}); rebuild with HIP_ARCH={hint}",
+                    "cannot load ROCm kernel module {} ({e}); this GPU is {gpu}, the kernels were compiled for [{}] with the {} ROCm toolchain (HIP {}); rebuild with CANDLE_ROCM_ARCHS={hint}",
                     module.name(),
                     Self::compiled_archs(),
                     super::kernels::BUILD_TRACK,

@@ -1,6 +1,6 @@
 // Adapted for the Candle TTS fork from Qntology 70bb874. See rocm/NOTICE.
 // GEMM used when rocBLAS cannot run on this GPU (no rocBLAS kernels for the target in the
-// installed ROCm release, see `RocmDevice::gemm`), or when CANDLE_ROCM_GEMM=hip.
+// installed ROCm release, see `RocmDevice::gemm`).
 //
 // Same contract as rocBLAS `<t>gemm_strided_batched` with alpha = 1 and beta = 0, column-major:
 //   C[i + j*ldc] = sum_p op(A)(i, p) * op(B)(p, j)        for i < m, j < n, p < k
