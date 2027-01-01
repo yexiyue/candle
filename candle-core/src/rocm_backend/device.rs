@@ -184,7 +184,7 @@ fn pool_keep_bytes() -> u64 {
 }
 
 impl RocmDevice {
-    pub(super) fn create(ordinal: usize, gemm_backend: GemmBackend) -> Result<Self> {
+    pub(super) fn create(ordinal: usize, requested: Option<GemmBackend>) -> Result<Self> {
         let hip = HipDevice::new(ordinal).w()?;
         hip.set_current().w()?;
         let arch = hip.arch().w()?;
@@ -202,6 +202,9 @@ impl RocmDevice {
                 super::kernels::BUILD_HIP_VERSION
             )
         }
+        // Never spawn a library probe for an incompatible adapter or SDK.
+        // The isolated probe supplies its own backend to avoid recursion.
+        let gemm_backend = requested.unwrap_or_else(|| super::probe::select(ordinal));
         let arch = Some(arch);
         let blas = match gemm_backend {
             GemmBackend::RocBlas => Some(RocBlas::new().w()?),
@@ -647,7 +650,7 @@ impl BackendDevice for RocmDevice {
             dev.set_current()?;
             return Ok(dev.clone());
         }
-        let dev = Self::create(ordinal, super::probe::select(ordinal))?;
+        let dev = Self::create(ordinal, None)?;
         super::probe::check(&dev)?;
         if dev.inner.trace {
             eprintln!("rocm ready {}", dev.cache_identity()?);

@@ -8,7 +8,7 @@ use std::{
 
 /// Only called by the standalone qualification executable.
 pub fn verify(ordinal: usize, backend: GemmBackend) -> Result<()> {
-    let gpu = RocmDevice::create(ordinal, backend)?;
+    let gpu = RocmDevice::create(ordinal, Some(backend))?;
     check(&gpu)?;
     println!(
         "{} {} {:?}",
