@@ -803,3 +803,33 @@ fn portable_audio_tiles_tails_and_ties() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn f16_pack_matches_rne_across_normal_and_subnormal_boundaries() -> Result<()> {
+    // Bracket both midpoint parities and the carry into the next exponent.
+    let mut data = Vec::new();
+    for bits in [
+        0u16, 1, 0x03ff, 0x0400, 0x3801, 0x3bff, 0x3c00, 0x3c01, 0x7bfe,
+    ] {
+        let lo = half::f16::from_bits(bits).to_f32();
+        let hi = half::f16::from_bits(bits + 1).to_f32();
+        let mid = ((lo + hi) * 0.5).to_bits();
+        for word in [mid - 1, mid, mid + 1] {
+            let v = f32::from_bits(word);
+            data.extend([v, -v]);
+        }
+    }
+    data.extend([0., -0., 65519., 65520., f32::INFINITY, f32::NEG_INFINITY]);
+    // A standalone cast below 4096 elements uses the host policy.
+    let data = data.repeat(4096usize.div_ceil(data.len()));
+    let gpu = Device::new_vulkan(0)?;
+    let x = Tensor::from_slice(&data, data.len(), &gpu)?;
+    let before = shaders::native_exec_count();
+    let y = x.to_dtype(DType::F16)?.to_vec1::<half::f16>()?;
+    assert!(shaders::native_exec_count() > before);
+    for (v, h) in data.into_iter().zip(y) {
+        assert_eq!(h.to_bits(), half::f16::from_f32(v).to_bits(), "{v:e}");
+    }
+    Ok(())
+}

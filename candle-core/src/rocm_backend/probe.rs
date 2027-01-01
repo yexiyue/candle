@@ -81,14 +81,46 @@ fn qualify(ordinal: usize) -> std::io::Result<bool> {
     }
 }
 
-pub(super) fn select(ordinal: usize) -> GemmBackend {
-    match qualify(ordinal) {
-        Ok(true) => GemmBackend::RocBlas,
+// Read once on first successful device creation. An explicit benchmark
+// backend must never be silently replaced when its qualification fails.
+pub(super) fn select(ordinal: usize) -> Result<GemmBackend> {
+    let mode = std::env::var_os("CANDLE_ROCM_GEMM").unwrap_or_else(|| "auto".into());
+    select_with(ordinal, &mode.to_string_lossy(), || qualify(ordinal))
+}
+
+fn select_with(
+    ordinal: usize,
+    mode: &str,
+    qualify: impl FnOnce() -> std::io::Result<bool>,
+) -> Result<GemmBackend> {
+    match mode {
+        "hip" => return Ok(GemmBackend::Hip),
+        "rocblas" | "auto" => (),
+        _ => crate::bail!("invalid CANDLE_ROCM_GEMM {mode:?}, expected auto, hip or rocblas"),
+    }
+    match qualify() {
+        Ok(true) => Ok(GemmBackend::RocBlas),
+        status if mode == "rocblas" => {
+            crate::bail!("ROCm adapter {ordinal}: required rocBLAS probe failed: {status:?}")
+        }
         status => {
             eprintln!("ROCm adapter {ordinal}: rocBLAS probe {status:?}, selecting HIP");
-            GemmBackend::Hip
+            Ok(GemmBackend::Hip)
         }
     }
+}
+
+#[test]
+fn explicit_gemm_never_substitutes_another_backend() -> Result<()> {
+    assert_eq!(select_with(0, "hip", || unreachable!())?, GemmBackend::Hip);
+    assert!(select_with(0, "unknown", || unreachable!()).is_err());
+    assert!(select_with(0, "rocblas", || Ok(false)).is_err());
+    assert!(select_with(0, "rocblas", || Err(std::io::ErrorKind::TimedOut.into())).is_err());
+    assert_eq!(select_with(0, "auto", || Ok(false))?, GemmBackend::Hip);
+    for mode in ["auto", "rocblas"] {
+        assert_eq!(select_with(0, mode, || Ok(true))?, GemmBackend::RocBlas);
+    }
+    Ok(())
 }
 
 #[test]

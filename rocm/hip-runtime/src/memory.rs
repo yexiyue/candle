@@ -5,6 +5,7 @@ use crate::error::{check_hip, Result};
 use hip_sys::hip_runtime::{self, hipMemcpyKind};
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Typed GPU memory buffer with RAII.
 pub struct DeviceBuffer<T> {
@@ -41,6 +42,10 @@ impl<T: Copy> DeviceBuffer<T> {
                     hip_runtime::hipMalloc(&mut ptr, bytes)
                 }
             })?;
+        }
+        if bytes != 0 {
+            let live = LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
         }
         Ok(Self {
             len,
@@ -127,11 +132,11 @@ impl<T: Copy> DeviceBuffer<T> {
 
 /// Number of `hipFree` / `hipFreeAsync` calls that failed in [`DeviceBuffer`]'s `Drop` (the memory
 /// of those buffers is leaked). Exposed for diagnostics, see [`free_failures`].
-static FREE_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FREE_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
 /// Number of device buffer frees that failed so far in this process.
 pub fn free_failures() -> usize {
-    FREE_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+    FREE_FAILURES.load(Ordering::Relaxed)
 }
 
 impl<T> Drop for DeviceBuffer<T> {
@@ -144,7 +149,7 @@ impl<T> Drop for DeviceBuffer<T> {
                 || (previous != self.device
                     && unsafe { hip_runtime::hipSetDevice(self.device) } != 0)
             {
-                FREE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FREE_FAILURES.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let code = unsafe {
@@ -158,7 +163,9 @@ impl<T> Drop for DeviceBuffer<T> {
                 unsafe { hip_runtime::hipSetDevice(previous) };
             }
             if code != hip_runtime::HIP_SUCCESS {
-                FREE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FREE_FAILURES.fetch_add(1, Ordering::Relaxed);
+            } else {
+                LIVE_BYTES.fetch_sub(self.len * std::mem::size_of::<T>(), Ordering::Relaxed);
             }
         }
     }
@@ -242,6 +249,7 @@ pub unsafe fn memcpy_htod(dst: *mut c_void, src: *const c_void, bytes: usize) ->
         hipMemcpyKind::hipMemcpyHostToDevice,
     ))?;
     UPLOADED.fetch_add(bytes, Ordering::Relaxed);
+    UPLOADED_CALLS.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -258,6 +266,7 @@ pub unsafe fn memcpy_dtoh(dst: *mut c_void, src: *const c_void, bytes: usize) ->
         hipMemcpyKind::hipMemcpyDeviceToHost,
     ))?;
     DOWNLOADED.fetch_add(bytes, Ordering::Relaxed);
+    DOWNLOADED_CALLS.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -284,12 +293,34 @@ pub unsafe fn memset(dst: *mut c_void, value: u8, bytes: usize) -> Result<()> {
     check_hip(hip_runtime::hipMemset(dst, value as i32, bytes))
 }
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 static UPLOADED: AtomicUsize = AtomicUsize::new(0);
 static DOWNLOADED: AtomicUsize = AtomicUsize::new(0);
 pub fn transfer_bytes() -> (usize, usize) {
     (
         UPLOADED.load(Ordering::Relaxed),
         DOWNLOADED.load(Ordering::Relaxed),
+    )
+}
+
+static UPLOADED_CALLS: AtomicUsize = AtomicUsize::new(0);
+static DOWNLOADED_CALLS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Successful nonempty hipMemcpy calls, host to device and device to host.
+/// These are API calls, not measured stalls.
+pub fn transfer_calls() -> (usize, usize) {
+    (
+        UPLOADED_CALLS.load(Ordering::Relaxed),
+        DOWNLOADED_CALLS.load(Ordering::Relaxed),
+    )
+}
+
+/// Process-wide current and peak requested DeviceBuffer bytes. An async
+/// free counts on enqueue. Excludes driver, library and cached pool memory.
+pub fn buffer_bytes() -> (usize, usize) {
+    (
+        LIVE_BYTES.load(Ordering::Relaxed),
+        PEAK_BYTES.load(Ordering::Relaxed),
     )
 }

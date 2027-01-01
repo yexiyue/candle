@@ -110,10 +110,24 @@ pub struct Counters {
     pub sync: usize,
     pub upload: usize,
     pub download: usize,
+    pub upload_calls: usize,
+    pub download_calls: usize,
+    /// Live buffer requests, excluding pool reservations and library workspaces.
+    pub live_buffer_bytes: usize,
+    /// Process high-water mark, not physical VRAM or a per-step delta.
+    pub peak_buffer_bytes: usize,
+    pub free_failures: usize,
 }
 pub fn counters() -> Counters {
     let (upload, download) = hip_runtime::memory::transfer_bytes();
+    let (upload_calls, download_calls) = hip_runtime::memory::transfer_calls();
+    let (live_buffer_bytes, peak_buffer_bytes) = hip_runtime::memory::buffer_bytes();
     Counters {
+        upload_calls,
+        download_calls,
+        live_buffer_bytes,
+        peak_buffer_bytes,
+        free_failures: hip_runtime::memory::free_failures(),
         hip_dispatch: DISPATCH.load(Ordering::Relaxed),
         rocblas: BLAS.load(Ordering::Relaxed),
         sync: SYNCS.load(Ordering::Relaxed),

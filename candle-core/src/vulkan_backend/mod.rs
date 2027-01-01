@@ -112,6 +112,7 @@ pub(crate) struct VulkanContext {
     /// Sticky error captured if a deferred batch submit/wait fails; prevents host reads from
     /// silently observing uncomputed output buffers.
     pub(crate) batch_error: OnceLock<String>,
+    native_pack: OnceLock<bool>,
     /// Buffers dropped while a deferred command batch was still open/in-flight, tagged with the
     /// active `batch_epoch` at drop time; only entries with `epoch <= completed_epoch` are
     /// recycled into `pool` (or released).

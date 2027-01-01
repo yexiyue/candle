@@ -11,9 +11,14 @@ use crate::vulkan_backend::qgpu::{self, GpuQuant};
 use crate::{CpuStorage, DType, Layout, Result, Shape, VulkanDevice, VulkanStorage};
 use half::{bf16, f16};
 
+// Every tensor has exactly one backing, including when promotion fails.
+enum Backing {
+    Mapped(VulkanStorage),
+    Local(GpuQuant),
+}
+
 pub struct QVulkanStorage {
-    data: Option<VulkanStorage>,
-    gpu: Option<GpuQuant>,
+    backing: Backing,
     dtype: GgmlDType,
     device: VulkanDevice,
 }
@@ -118,7 +123,7 @@ fn dequantize_into<T: GgmlType>(blocks: &[T], out: &mut [f32]) -> Result<()> {
 impl QVulkanStorage {
     /// Whether this quantized tensor's weights live in device-local GPU VRAM (`GpuQuant`).
     pub fn is_on_gpu(&self) -> bool {
-        self.gpu.is_some()
+        matches!(&self.backing, Backing::Local(_))
     }
 
     pub fn zeros(device: &VulkanDevice, elem_count: usize, dtype: GgmlDType) -> Result<Self> {
@@ -126,8 +131,7 @@ impl QVulkanStorage {
         let mut data = device.alloc_buffer(bytes, DType::U8)?;
         data.as_bytes_mut()?.fill(0);
         Ok(Self {
-            data: Some(data),
-            gpu: None,
+            backing: Backing::Mapped(data),
             dtype,
             device: device.clone(),
         })
@@ -140,8 +144,7 @@ impl QVulkanStorage {
         if qgpu::want_quant_on_gpu(device, dtype, bytes.len()) {
             if let Ok(g) = GpuQuant::from_ggml(device, dtype, bytes) {
                 return Ok(Self {
-                    data: None,
-                    gpu: Some(g),
+                    backing: Backing::Local(g),
                     dtype,
                     device: device.clone(),
                 });
@@ -149,25 +152,22 @@ impl QVulkanStorage {
         }
         let data = device.upload_bytes(bytes, bytes.len(), DType::U8)?;
         Ok(Self {
-            data: Some(data),
-            gpu: None,
+            backing: Backing::Mapped(data),
             dtype,
             device: device.clone(),
         })
     }
 
     fn maybe_promote(&mut self) {
-        if self.gpu.is_some() {
+        let Backing::Mapped(data) = &self.backing else {
             return;
-        }
-        let Some(data) = &self.data else { return };
+        };
         if !qgpu::want_quant_on_gpu(&self.device, self.dtype, data.capacity_bytes) {
             return;
         }
         let Ok(bytes) = data.as_bytes() else { return };
         if let Ok(g) = GpuQuant::from_ggml(&self.device, self.dtype, bytes) {
-            self.gpu = Some(g);
-            self.data = None;
+            self.backing = Backing::Local(g);
         }
     }
 
@@ -180,10 +180,9 @@ impl QVulkanStorage {
     }
 
     pub fn storage_size_in_bytes(&self) -> usize {
-        match (&self.data, &self.gpu) {
-            (Some(d), _) => d.capacity_bytes,
-            (None, Some(g)) => g.ggml_bytes(),
-            (None, None) => 0,
+        match &self.backing {
+            Backing::Mapped(d) => d.capacity_bytes,
+            Backing::Local(g) => g.ggml_bytes(),
         }
     }
 
@@ -192,20 +191,19 @@ impl QVulkanStorage {
     }
 
     fn with_host_bytes<R>(&self, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
-        match (&self.data, &self.gpu) {
-            (Some(d), _) => f(d.as_bytes()?),
-            (None, Some(g)) => {
+        match &self.backing {
+            Backing::Mapped(d) => f(d.as_bytes()?),
+            Backing::Local(g) => {
                 let v = g.to_ggml()?;
                 let tmp = self.device.upload_bytes(&v, v.len(), DType::U8)?;
                 f(tmp.as_bytes()?)
             }
-            (None, None) => crate::bail!("vulkan quantized storage holds no data"),
         }
     }
 
     pub fn dequantize(&self, elem_count: usize) -> Result<VulkanStorage> {
         let elem_count = elem_count.min(self.elem_count());
-        if let Some(g) = &self.gpu {
+        if let Backing::Local(g) = &self.backing {
             if let Ok(s) = g.dequantize(elem_count, DType::F32, &self.device) {
                 return Ok(s);
             }
@@ -220,7 +218,7 @@ impl QVulkanStorage {
     }
 
     pub fn dequantize_f16(&self, elem_count: usize) -> Result<VulkanStorage> {
-        if let Some(g) = &self.gpu {
+        if let Backing::Local(g) = &self.backing {
             let n = elem_count.min(self.elem_count());
             if let Ok(s) = g.dequantize(n, DType::F16, &self.device) {
                 return Ok(s);
@@ -245,10 +243,12 @@ impl QVulkanStorage {
                 expected
             )
         }
-        self.gpu = None;
-        match &mut self.data {
-            Some(d) => d.as_bytes_mut()?.copy_from_slice(bytes),
-            None => self.data = Some(self.device.upload_bytes(bytes, bytes.len(), DType::U8)?),
+        match &mut self.backing {
+            Backing::Mapped(d) => d.as_bytes_mut()?.copy_from_slice(bytes),
+            Backing::Local(_) => {
+                let data = self.device.upload_bytes(bytes, bytes.len(), DType::U8)?;
+                self.backing = Backing::Mapped(data);
+            }
         }
         self.maybe_promote();
         Ok(())
@@ -319,7 +319,7 @@ impl QVulkanStorage {
                 "quantized embedding hidden size {hidden} is not divisible by block size {block}"
             )
         }
-        if let Some(g) = &self.gpu {
+        if let Backing::Local(g) = &self.backing {
             if let Ok(s) = g.embedding(rows, hidden, &ids, &self.device) {
                 return Ok(s);
             }
@@ -359,7 +359,7 @@ impl QVulkanStorage {
             )
         }
         let (dst_shape, mkn) = qmatmul_shapes(self_shape, layout)?;
-        if let Some(g) = &self.gpu {
+        if let Backing::Local(g) = &self.backing {
             if let Ok(out) = g.matmul(mkn, storage, layout) {
                 let in_dtype = storage.dtype();
                 return match in_dtype {
@@ -405,7 +405,7 @@ impl QVulkanStorage {
         };
         let out_shape = Shape::from((bsz, topk, n));
         let in_dtype = x.dtype();
-        if let Some(g) = &self.gpu {
+        if let Backing::Local(g) = &self.backing {
             if let Ok(out32) = g.indexed_moe_forward((n_exp, n, k), x, x_l, ids, ids_l) {
                 return match in_dtype {
                     DType::F32 => Ok((out32, out_shape)),

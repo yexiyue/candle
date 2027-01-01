@@ -540,6 +540,7 @@ fn init_vulkan(
         batch_epoch: AtomicU64::new(0),
         completed_epoch: AtomicU64::new(0),
         batch_error: OnceLock::new(),
+        native_pack: OnceLock::new(),
         deferred_returns: Mutex::new(Vec::new()),
         kernels: Mutex::new(HashMap::new()),
         pipeline_cache,
@@ -636,6 +637,7 @@ impl VulkanDevice {
             inner,
             plan: tuning::current_plan(),
         };
+        shaders::packing::qualify(&device)?;
         device.plan.validate_device(&device)?;
         Ok(device)
     }
@@ -700,13 +702,14 @@ impl VulkanDevice {
         };
         let fused = self.native_kernels_enabled();
         let driver = ctx.driver_uuid;
+        let pack = ctx.native_pack.get().copied()?;
         let features = caps.feature_key();
         let mut order = String::with_capacity(2 * ctx.memory_types.len());
         for mt in &ctx.memory_types {
             use std::fmt::Write;
             write!(&mut order, "{mt:02x}").ok()?;
         }
-        Some(format!("vk2-{id}-{driver:032x}-{features}-native{native}-{fused}-local{}-{}-{:x}-{order}-{:x}-{:x}-{}-{}",
+        Some(format!("vk2-{id}-{driver:032x}-{features}-pack{pack}-native{native}-{fused}-local{}-{}-{:x}-{order}-{:x}-{:x}-{}-{}",
             ctx.fast_local, ctx.device_type.as_raw(), ctx.mapped_local_types,
             ctx.pool_limit, ctx.vram_reserve, ctx.slab_mode, ctx.queue_family))
     }

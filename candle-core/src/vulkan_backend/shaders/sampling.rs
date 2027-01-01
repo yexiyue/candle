@@ -296,25 +296,9 @@ void main(){
     }
 }"#;
 
-// Some drivers truncate packHalf2x16. Each finite sum of two half values
-// is a multiple of 2^-24, so subnormal results already fit exactly.
+// The shared shader preparation step handles native half rounding.
 fn axis_source(dtype: DType) -> String {
-    if dtype == DType::BF16 {
-        return packed_source(HALF_AXIS.to_owned(), dtype);
-    }
-    let helper = r#"#version 450
-uint half_rne(float v) {
-    uint b=floatBitsToUint(v);
-    uint sign=(b>>16u)&0x8000u;
-    uint a=b&0x7fffffffu;
-    if(a>=0x477ff000u) return sign|(a>0x7f800000u?0x7e00u:0x7c00u);
-    if(a<0x38800000u) return sign|uint(abs(v)*16777216.0);
-    return sign|((a+0xfffu+((a>>13u)&1u)-0x38000000u)>>13u);
-}
-uint pack_rne(vec2 v) { return half_rne(v.x)|(half_rne(v.y)<<16u); }"#;
-    HALF_AXIS
-        .replace("acc=packHalf2x16", "acc=pack_rne")
-        .replace("#version 450", helper)
+    packed_source(HALF_AXIS.to_owned(), dtype)
 }
 
 pub(super) fn sum_half_axis(

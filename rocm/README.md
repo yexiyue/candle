@@ -1,6 +1,6 @@
 # ROCm 推理后端
 
-统一开发分支 `feat/gpu-inference`，目标为 Windows 11 x64 Radeon 独显。尚无 Radeon 独显计算验收记录。默认构建没有 HIP 依赖。ROCm 产物直接依赖 AMD HIP 运行时，缺少运行库时系统加载器可能在进入 main 前结束进程。AMD 库、架构数据库和权重均需另行安装。
+统一开发分支 `feat/gpu-inference`，目标为 Windows 11 x64 Radeon 独显。已在 RX 9060 XT 确认设备枚举、HIP 和 rocBLAS 计算及下列算子，模型验收另计。默认构建没有 HIP 依赖。ROCm 产物直接依赖 AMD HIP 运行时，缺少运行库时系统加载器可能在进入 main 前结束进程。AMD 库、架构数据库和权重均需另行安装。
 
 ## 构建和验证
 
@@ -27,6 +27,35 @@ cargo test -p candle-core --release --features rocm --test rocm_tts -- --ignored
 探针的 hip 检查必须成功。rocblas 子进程退出异常、超时、缺库或计算错误时主程序选择 HIP。把同次构建的探针放到使用者可执行文件旁，缺少探针时只启用 HIP。每进程初次打开设备时验证 F32、F16、BF16 批量矩阵乘与读回。首次验证不能保证所有实际形状都有对应的库内核，执行错误会终止当前请求。进程退出后再切换 SDK 或设备。
 
 无 SDK 的开发机可以设置 `CANDLE_ROCM_CHECK_ONLY=1` 执行 `cargo check -p candle-nn -p candle-transformers --features rocm`。此选项跳过链接和 HIP 编译，嵌入空镜像并拒绝所有真实架构，只用于 Rust 类型检查。正常构建必须移除此变量，明确传入逗号分隔的目标架构。
+
+## 分离评估 HIP 与 rocBLAS
+
+`CANDLE_ROCM_GEMM` 只在首次成功创建设备时生效。每次切换使用独立进程。
+
+- `auto` 或未设置沿用外部探针判定。候选失败会打印原因并选择同卡 HIP。
+- `hip` 跳过外部 rocBLAS 试算，仍在进程内校验 HIP。适合建立纯 HIP 基线。
+- `rocblas` 要求隔离试算成功。超时、缺少探针或非零退出都会拒绝创建设备，不能把 HIP 样本误列为库性能。独立探针自身始终以传入的显式参数为准。
+
+`counters()` 分开统计显式同步、成功的非空主机复制调用数和传输字节。复制调用数不能视为测得的 CPU 阻塞次数。进程内 `live_buffer_bytes` 和 `peak_buffer_bytes` 是所有设备的 DeviceBuffer 请求字节，异步释放按成功入队计，释放失败保留字节并增加 `free_failures`。峰值为进程高水位，不能做逐轮差值，不覆盖驱动、内存池保留量和外部库工作区。
+
+## Windows 应用目录与设备身份
+
+2027-01-01 在 Windows 11 26H1、驱动 32.0.31044.16 上，系统自带 `amdhip64_7.dll` 报告 HIP 7.2.60201。仅把 Core SDK 的 bin 放在 PATH 首位仍加载系统运行库。将测试程序与匹配的运行库、依赖和隔离探针放在同一专用目录后，`list` 确认为 HIP 7.17.26434。不要修改 System32，也不要绕过版本检查。保留同一 SDK 的库相对路径和许可声明。Windows 上用 `cargo test --no-run` 编译后，可从该目录直接运行生成的测试程序并传入 `--ignored --test-threads=1`。
+
+实测 RX 9060 XT 为 `gfx1200`、wave32、HIP 1、PCI 0000:03:00.0、integrated=false、17095983104 字节全局内存。HIP 0 为 gfx1036 核显。Vulkan 默认子组为 64，不能用来推定 HIP 波宽。[AMD 10.2 矩阵](https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html)列出 Windows 11 25H2 与 Adrenalin 26.11.2，本次系统与驱动组合单独记录。
+
+### gfx1200 算子验收范围
+
+Windows x64 交叉目标构建，Core 10.2.0 的 clang 重新编译 gfx1200，运行端仅使用同版运行库及 gfx120X 架构数据。两个独立进程分别强制 HIP 和 rocBLAS，均通过 5 项 rocm_tts 设备测试。以下只记录功能验证，设备有其他负载，不报告速度。
+
+| 路径 | 通过的实测条件 |
+| --- | --- |
+| 独立矩阵探针 | F32、F16、BF16 双批置换，库模式实际调用 3 次 rocBLAS |
+| 语音 | 码本、重复惩罚、采样、带偏移掩码的分组注意力、声学舍入与逐通道卷积 |
+| Q8_0 | 1、9、17 行与 CPU 解量化参考比较 |
+| 布局与释放 | 非连续切片转置、广播、重复索引、归约、转置卷积对照 CPU，16 轮同步后请求字节回到起点且释放错误未增加 |
+
+未覆盖 wave64 设备、完整的 KV 更新矩阵、工作区不足与长时间压力。强制库模式仅约束适用的矩阵乘，其余算子仍用 HIP。
 
 ## Windows 编译记录
 

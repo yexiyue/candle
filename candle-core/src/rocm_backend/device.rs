@@ -204,7 +204,10 @@ impl RocmDevice {
         }
         // Never spawn a library probe for an incompatible adapter or SDK.
         // The isolated probe supplies its own backend to avoid recursion.
-        let gemm_backend = requested.unwrap_or_else(|| super::probe::select(ordinal));
+        let gemm_backend = match requested {
+            Some(backend) => backend,
+            None => super::probe::select(ordinal)?,
+        };
         let arch = Some(arch);
         let blas = match gemm_backend {
             GemmBackend::RocBlas => Some(RocBlas::new().w()?),

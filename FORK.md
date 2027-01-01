@@ -169,10 +169,23 @@ Candle overrides from each workspace root and refresh its lockfile.
 
 The GPU development branch is `feat/gpu-inference`. Windows HIP compilation
 and adapter inventory are separate from Radeon inference qualification.
-
+Use separate processes with `CANDLE_ROCM_GEMM=hip` and `rocblas` for
+controlled comparisons. The latter requires a successful isolated probe.
+Buffer high-water marks count requested bytes, excluding pool reservations.
 
 Local addition based on Qntology 70bb874, with no upstream PR. See
 [ROCm build and qualification](rocm/README.md). The optional feature uses the
 existing Candle device, storage, quantized and NN interfaces. CUDA and HIP
 share the four scalar inference functions in `candle-kernels/src/tts.cuh`.
 No Vulkan runtime, calibration policy or shader cache is used by this backend.
+
+## Vulkan half packing qualification
+
+The same Windows RX 9060 XT failed five synchronization and speech checks
+before the fix. Test dynamic half conversion on each logical device, including
+ties and subnormals. When the native instruction fails, compile integer
+round-to-nearest-even packing into shaders that use it. The shader source and
+tuning identity distinguish the paths. F32 speech rounding follows the fused
+kernel policy. Quantized storage has a single mapped or device-local owner.
+The sync, TTS, ops and indexing suites passed 30 device tests on this adapter
+and on macOS MoltenVK, including a new half boundary test.

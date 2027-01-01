@@ -112,3 +112,43 @@ fn quantized_single_row_and_prefill() -> Result<()> {
     }
     Ok(())
 }
+
+fn layout_and_audio(d: &Device) -> Result<Vec<Vec<f32>>> {
+    let x =
+        Tensor::from_vec((0..24).map(|i| i as f32).collect::<Vec<_>>(), 24, d)?.reshape((4, 6))?;
+    let view = x.narrow(1, 1, 4)?.t()?;
+    let bias = Tensor::new(&[1f32, -1., 2., -2.], d)?;
+    let ids = Tensor::new(&[3u32, 1, 1, 0], d)?;
+    let y = view.broadcast_add(&bias)?.index_select(&ids, 0)?;
+    let audio = y.reshape((1, 4, 4))?;
+    let w = Tensor::from_vec(
+        (0..24).map(|i| (i % 5) as f32 - 2.).collect::<Vec<_>>(),
+        (4, 2, 3),
+        d,
+    )?;
+    let decoded = audio.conv_transpose1d(&w, 1, 1, 2, 1, 1)?;
+    [view.contiguous()?, y.sum(1)?, decoded]
+        .iter()
+        .map(|t| t.flatten_all()?.to_vec1::<f32>())
+        .collect()
+}
+
+#[test]
+#[ignore = "requires ROCm hardware"]
+fn strided_broadcast_indices_reduction_and_audio_reuse() -> Result<()> {
+    let d = device()?;
+    let expected = layout_and_audio(&Device::Cpu)?;
+    let before = counters();
+    for _ in 0..16 {
+        assert_eq!(layout_and_audio(&d)?, expected);
+    }
+    d.synchronize()?;
+    let after = counters();
+    assert!(after.hip_dispatch > before.hip_dispatch);
+    assert!(after.upload_calls > before.upload_calls);
+    assert!(after.download_calls > before.download_calls);
+    assert!(after.peak_buffer_bytes > before.live_buffer_bytes);
+    assert_eq!(after.free_failures, before.free_failures);
+    assert_eq!(after.live_buffer_bytes, before.live_buffer_bytes);
+    Ok(())
+}

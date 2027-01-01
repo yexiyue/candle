@@ -23,6 +23,7 @@ mod attention;
 pub use attention::sdpa_count;
 mod half;
 mod indexing;
+pub(super) mod packing;
 mod sampling;
 use super::{VulkanDevice, VulkanStorage};
 use crate::op::{CmpOp, ReduceOp};
@@ -651,7 +652,11 @@ pub(crate) fn kernel(
     source: impl FnOnce() -> String,
 ) -> Result<Arc<Kernel>> {
     cached_kernel(dev, key, bindings, push_size, || {
-        let src = source();
+        let src = if dev.ctx().native_pack.get() == Some(&true) {
+            source()
+        } else {
+            packing::portable(source())
+        };
         let (disk_path, cached_spv) = load_spirv_disk(&src);
         if let Some(words) = cached_spv {
             return Ok(words);
@@ -1034,9 +1039,15 @@ fn run_map(
     expr: &str,
     p0: f32,
     p1: f32,
+    speech: bool,
 ) -> Result<Option<VulkanStorage>> {
     let n = layout.shape().elem_count();
-    if !ready(src, n) || !fits_u32(span(layout)) {
+    let fused = speech
+        && src.dtype == DType::F32
+        && fits_u32(n)
+        && src.device.limits().max_invocations >= WG
+        && native_policy(&src.device, true);
+    if (!fused && !ready(src, n)) || !fits_u32(span(layout)) {
         return Ok(None);
     }
     let Some((dims, strides)) = collapse(layout.dims(), &[layout.stride()]) else {
@@ -1068,7 +1079,7 @@ pub fn try_round_even(x: &crate::Tensor) -> Result<Option<crate::Tensor>> {
     let crate::Storage::Vulkan(src) = &*storage else {
         return Ok(None);
     };
-    let out = run_map(src, x.layout(), "round_even", "roundEven(v)", 0., 0.)?;
+    let out = run_map(src, x.layout(), "round_even", "roundEven(v)", 0., 0., true)?;
     Ok(out.map(|out| {
         crate::tensor::from_storage(
             crate::Storage::Vulkan(out),
@@ -1090,7 +1101,7 @@ pub(crate) fn unary(
     let Some(expr) = unary_expr(name) else {
         return Ok(None);
     };
-    run_map(src, layout, &format!("unary_{name}"), expr, 0.0, 0.0)
+    run_map(src, layout, &format!("unary_{name}"), expr, 0.0, 0.0, false)
 }
 
 pub(crate) fn affine(
@@ -1106,6 +1117,7 @@ pub(crate) fn affine(
         "v * pc.p0 + pc.p1",
         mul as f32,
         add as f32,
+        false,
     )
 }
 
