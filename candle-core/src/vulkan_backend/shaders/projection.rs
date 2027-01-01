@@ -1,5 +1,5 @@
 //! Register-tiled F16 matrix products for short transformer sequences.
-use super::super::qgpu;
+use super::super::{ops, qgpu};
 use super::*;
 use crate::{Storage, Tensor};
 
@@ -60,32 +60,31 @@ pub(crate) fn project(
     let small = matches!(m, 5 | 6);
     let fused = up.is_some();
     let groups = n / if small { 16 } else { 4 };
-    let limit = dev.limits().max_storage_buffer_range as usize;
+    let limits = dev.limits();
+    let Some(count) = ops::output(limits, DType::F16, &[m, n]) else {
+        return Ok(None);
+    };
+    let bindings = if fused { 4 } else { 3 };
+    let grid = [groups as u32, 1, 1];
+    let shared = 6 * 32 * if fused { 16 } else { 8 };
     let valid = |(buf, off): (&VulkanStorage, usize), rows: usize| {
-        buf.dtype == DType::F16
-            && std::ptr::eq(buf.device.ctx(), dev.ctx())
-            && off.is_multiple_of(4)
-            && buf.capacity_bytes <= limit
+        off.is_multiple_of(4)
             && rows
                 .checked_mul(k)
                 .and_then(|v| off.checked_add(v))
-                .is_some_and(|end| end <= buf.numel && fits_u32(end))
+                .is_some_and(|end| ops::input(dev, buf, DType::F16, end))
     };
     if !(small || (19..=24).contains(&m))
         || k < 512
         || !k.is_multiple_of(16)
-        || n == 0
         || !n.is_multiple_of(16)
-        || groups > dev.limits().max_workgroup_count[0] as usize
-        || dev.limits().max_invocations < 32
-        || dev.limits().max_shared_memory < 6 * 32 * 16
+        || !ops::supports(limits, grid, 32, shared, bindings, 24)
         || exec_mode() != ExecMode::Auto
         || !qgpu::enabled(dev)
         || !qgpu::unified(dev.ctx())
         || !valid(x, m)
         || !valid(w, n)
         || up.is_some_and(|u| !valid(u, n))
-        || m * n > limit / 2
     {
         return Ok(None);
     }
@@ -95,9 +94,7 @@ pub(crate) fn project(
         (false, true) => "dot6",
         (false, false) => "dot24",
     };
-    let kernel = kernel(dev, key, if fused { 4 } else { 3 }, 24, || {
-        source(fused, small)
-    })?;
+    let kernel = kernel(dev, key, bindings, 24, || source(fused, small))?;
     let push = Push::new()
         .u(m)
         .u(n)
@@ -105,9 +102,9 @@ pub(crate) fn project(
         .u(x.1)
         .u(w.1)
         .u(up.map_or(0, |u| u.1));
-    let out = dev.alloc_buffer(m * n, DType::F16)?;
-    let grid = [groups as u32, 1, 1];
-    let flops = 2 * (m * n * k) as u64;
+    let mut out = dev.alloc_buffer(count, DType::F16)?;
+    super::super::tuning::prepare_output(&mut out)?;
+    let flops = 2 * count as u64 * k as u64;
     if let Some((u, _)) = up {
         run_with_flops(dev, &kernel, &[x.0, w.0, &out, u], &push.0, grid, 2 * flops)?;
         FUSED.fetch_add(1, Ordering::Relaxed);
@@ -122,9 +119,12 @@ pub(crate) fn project(
 /// Returns None for unsupported shapes, layouts, devices or gradient tracking.
 pub fn try_swiglu_projection(x: &Tensor, gate: &Tensor, up: &Tensor) -> Result<Option<Tensor>> {
     if !x.device().is_vulkan()
-        || [x, gate, up]
-            .iter()
-            .any(|v| v.track_op() || !v.is_contiguous() || v.dtype() != DType::F16)
+        || [x, gate, up].iter().any(|v| {
+            v.track_op()
+                || ops::count(v.dims()).is_none()
+                || !v.is_contiguous()
+                || v.dtype() != DType::F16
+        })
         || gate.dims() != up.dims()
         || gate.rank() != 2
     {

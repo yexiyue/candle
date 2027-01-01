@@ -1,6 +1,7 @@
 //! Single-dispatch grouped-query attention for short speech sequences.
 //! A workgroup owns one query row. Keys and values stay in their original
 //! strided layouts, including cache views with fewer heads than the query.
+use super::super::ops;
 use super::*;
 
 static PACKED_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
@@ -105,18 +106,24 @@ impl VulkanStorage {
         {
             crate::bail!("invalid Vulkan SDPA dimensions or scale")
         }
-        if !matches!(self.dtype, DType::F16 | DType::BF16 | DType::F32)
+        if !ops::float(self.dtype)
             || width == 0
             || width > 128
             || !width.is_multiple_of(2)
             || len > 256
             || exec_mode() == ExecMode::Host
-            || !conv_enabled(dev)
-            || !dev.ctx().native_ok.load(Ordering::Relaxed)
+            || !ops::native(dev)
         {
             crate::bail!("unsupported Vulkan SDPA input or execution mode")
         }
-        let limit = dev.limits().max_storage_buffer_range as usize;
+        let count = ops::output(dev.limits(), self.dtype, ql.dims())
+            .ok_or_else(|| Error::Msg("Vulkan SDPA output too large".into()))?;
+        let rows = count / width;
+        let groups = grid_2d(dev, rows);
+        let bindings = if mask.is_some() { 5 } else { 4 };
+        if (groups[0] as usize * groups[1] as usize) < rows {
+            crate::bail!("Vulkan SDPA dispatch too large")
+        }
         let mut push = Push::new()
             .u(heads)
             .u(tokens)
@@ -127,14 +134,8 @@ impl VulkanStorage {
             .f(scale);
         for (buf, l) in [(self, ql), key, value] {
             let strides = l.stride();
-            if !std::ptr::eq(buf.device.ctx(), dev.ctx())
-                || buf.dtype != self.dtype
+            if !ops::view(dev, buf, self.dtype, l)
                 || strides[3] != 1
-                || buf.capacity_bytes > limit
-                || span(l) > buf.numel
-                || !fits_u32(span(l))
-                || !fits_u32(l.start_offset())
-                || strides.iter().any(|&s| !fits_u32(s))
                 || (self.dtype != DType::F32
                     && (!l.start_offset().is_multiple_of(2)
                         || strides[..3]
@@ -146,48 +147,40 @@ impl VulkanStorage {
             }
             push = push.u(l.start_offset()).arr(&strides[..3], 3);
         }
-        let count = ql
-            .dims()
-            .iter()
-            .try_fold(1usize, |a, &d| a.checked_mul(d))
-            .filter(|&n| n <= limit / self.dtype.size_in_bytes() && fits_u32(n))
-            .ok_or_else(|| Error::Msg("Vulkan SDPA output too large".into()))?;
-        let rows = count / width;
-        let groups = grid_2d(dev, rows);
-        if (groups[0] as usize * groups[1] as usize) < rows {
-            crate::bail!("Vulkan SDPA dispatch too large")
-        }
         push = push.u(rows);
         let mask_dtype = mask.map(|(m, _)| m.dtype);
         if let Some((m, l)) = mask {
-            if !matches!(m.dtype, DType::F16 | DType::BF16 | DType::F32)
-                || !std::ptr::eq(dev.ctx(), m.device.ctx())
-                || dev.limits().max_storage_bindings < 5
+            if !ops::float(m.dtype)
                 || l.dims() != [b, heads, tokens, len]
-                || m.capacity_bytes > limit
-                || span(l) > m.numel
-                || !fits_u32(span(l))
-                || l.stride().iter().any(|&s| !fits_u32(s))
+                || !ops::view(dev, m, m.dtype, l)
             {
                 crate::bail!("invalid Vulkan SDPA additive mask")
             }
             push = push.u(l.start_offset()).arr(l.stride(), 4);
         }
+        // query[64] (vec2), partial[64] and scores[256] (float).
+        let shared = (2 * 64 + 64 + 256) * 4;
+        if !ops::supports(
+            dev.limits(),
+            groups,
+            64,
+            shared,
+            bindings,
+            push.0.len() as u32,
+        ) {
+            crate::bail!("Vulkan SDPA exceeds device limits")
+        }
         let one_key = width == 128 && (17..=64).contains(&len) && !causal && tokens > 1;
         let key = format!("sdpa_{:?}_{mask_dtype:?}_{one_key}", self.dtype);
-        let kernel = kernel(
-            dev,
-            &key,
-            if mask.is_some() { 5 } else { 4 },
-            push.0.len() as u32,
-            || source(self.dtype, mask_dtype, one_key),
-        )?;
+        let kernel = kernel(dev, &key, bindings, push.0.len() as u32, || {
+            source(self.dtype, mask_dtype, one_key)
+        })?;
         let out = dev.alloc_kernel_output(count, self.dtype)?;
         let buffers = [self, k, v, &out, mask.map_or(self, |m| m.0)];
         run_with_flops(
             dev,
             &kernel,
-            &buffers[..if mask.is_some() { 5 } else { 4 }],
+            &buffers[..bindings as usize],
             &push.0,
             groups,
             4 * count as u64 * len as u64,

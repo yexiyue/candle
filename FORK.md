@@ -17,6 +17,15 @@ used by [yexiyue/talechime](https://github.com/yexiyue/talechime) through a work
 
 ## Patches
 
+### Portable Vulkan runtime
+
+The branch `feat/portable-vulkan-runtime` builds on `89cc2e5d`. Pin one
+immutable revision across the four workspace patches. The runtime owns
+hardware discovery, memory, submission, operator eligibility, and isolated
+projection tuning. The consumer owns speech quality and backend admission.
+This is a fork-local change. See [the Vulkan guide](VULKAN.md) for the API,
+scope and validation limits. Earlier performance results use older revisions.
+
 ### Shared GPU inference layers
 
 Local changes, no upstream PR yet.

@@ -8,13 +8,10 @@
 //! elementwise maps use CPU snapshots on a discrete GPU.
 //!
 //! Whether the general F32 kernels run is decided by [`native_enabled`]:
-//! `CANDLE_VULKAN_NATIVE=1|0` (or the original `JOSHUA_VULKAN_NATIVE`) forces
-//! them on or off; by default they run on integrated GPUs and whenever the
-//! tensor memory is device local (unified memory), and stay off on discrete
-//! GPUs whose tensors live in system memory behind a PCIe link, where the CPU
-//! path is usually faster, and on software (CPU type) Vulkan devices. Small ops
-//! always use the CPU path because a dispatch costs more than the work itself
-//! (`CANDLE_VULKAN_NATIVE_MIN_ELEMS`, `CANDLE_VULKAN_NATIVE_MIN_FLOPS`).
+//! `CANDLE_VULKAN_NATIVE=1|0` overrides the default policy. Small operations
+//! can continue an open batch to avoid a host round trip. For a new batch
+//! the thresholds are `CANDLE_VULKAN_NATIVE_MIN_ELEMS` and
+//! `CANDLE_VULKAN_NATIVE_MIN_FLOPS`.
 
 pub mod fused;
 mod rotary_qk;
@@ -51,14 +48,12 @@ static NATIVE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static MIN_ELEMS_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static MIN_FLOPS_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-fn env_flag(names: &[&str]) -> Option<bool> {
-    for n in names {
-        if let Ok(v) = std::env::var(n) {
-            let v = v.trim().to_ascii_lowercase();
-            return Some(!(v.is_empty() || v == "0" || v == "false" || v == "off" || v == "no"));
-        }
-    }
-    None
+fn env_flag(name: &str) -> Option<bool> {
+    let value = std::env::var(name).ok()?;
+    Some(!matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "off" | "no"
+    ))
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -67,12 +62,12 @@ fn env_usize(name: &str) -> Option<usize> {
 
 fn env_native() -> Option<bool> {
     static FLAG: OnceLock<Option<bool>> = OnceLock::new();
-    *FLAG.get_or_init(|| env_flag(&["CANDLE_VULKAN_NATIVE", "JOSHUA_VULKAN_NATIVE"]))
+    *FLAG.get_or_init(|| env_flag("CANDLE_VULKAN_NATIVE"))
 }
 
 fn debug_enabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| env_flag(&["CANDLE_VULKAN_DEBUG", "JOSHUA_VULKAN_DEBUG"]).unwrap_or(false))
+    *FLAG.get_or_init(|| env_flag("CANDLE_VULKAN_DEBUG").unwrap_or(false))
 }
 
 fn min_elems() -> usize {
@@ -222,13 +217,14 @@ pub fn host_wait_count() -> usize {
 
 fn sync_submit_enabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| env_flag(&["CANDLE_VULKAN_SYNC_SUBMIT"]).unwrap_or(false))
+    *FLAG.get_or_init(|| env_flag("CANDLE_VULKAN_SYNC_SUBMIT").unwrap_or(false))
 }
 
 /// Test-only switch (`CANDLE_VULKAN_TEST_FORCE_FUSED=1`) allowing fused GLSL, GpuQuant, and GDN
 /// shaders to execute on CPU-type Vulkan devices (such as Mesa lavapipe) in CI verification.
 pub(crate) fn test_force_fused() -> bool {
-    env_flag(&["CANDLE_VULKAN_TEST_FORCE_FUSED"]).unwrap_or(false)
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| env_flag("CANDLE_VULKAN_TEST_FORCE_FUSED").unwrap_or(false))
 }
 
 /// Maximum cumulative FLOPs recorded into a single submission on unified/iGPU devices before
@@ -280,7 +276,7 @@ fn fnv1a_128(data: &[u8]) -> u128 {
 }
 
 fn vulkan_cache_dir() -> Option<std::path::PathBuf> {
-    if env_flag(&["CANDLE_VULKAN_SHADER_CACHE"]) != Some(true) {
+    if env_flag("CANDLE_VULKAN_SHADER_CACHE") != Some(true) {
         return None;
     }
     if let Ok(v) = std::env::var("CANDLE_CACHE_DIR") {
@@ -422,16 +418,16 @@ uint pack_bf16x2(float a, float b) {
 
 fn log_fallback(op: &str, err: &Error) {
     if debug_enabled() {
-        eprintln!("vulkan: {op} fell back to CPU: {err}");
+        eprintln!("vulkan: {op} kernel unavailable: {err}");
     }
 }
 
 fn vk_err(dev: &VulkanDevice, what: &str, e: vk::Result) -> Error {
+    let error = Error::Msg(format!("vulkan {what} failed: {e:?}"));
     if e == vk::Result::ERROR_DEVICE_LOST {
-        dev.ctx().native_ok.store(false, Ordering::Relaxed);
-        eprintln!("vulkan: device lost during {what}, GPU kernels disabled for this device");
+        dev.ctx().isolate_device_loss(&error);
     }
-    Error::Msg(format!("vulkan {what} failed: {e:?}"))
+    error
 }
 
 // ---------------------------------------------------------------------------
@@ -515,9 +511,9 @@ fn workgroup_barriers(module: &mut naga::Module) {
 // ---------------------------------------------------------------------------
 
 /// A compiled compute pipeline, cached per device.
-#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Kernel {
-    q8: bool,
+    owner: vk::Device,
+    fused: bool,
     module: vk::ShaderModule,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -603,7 +599,8 @@ impl Kernel {
                 }
             };
         Ok(Kernel {
-            q8: false,
+            owner: d.handle(),
+            fused: false,
             module,
             set_layout,
             layout,
@@ -617,43 +614,32 @@ impl Kernel {
 // Naga does not parse the cooperative matrix extension. Embed the module
 // generated from coop.comp so normal builds do not require a Vulkan SDK.
 pub(super) fn cooperative_kernel(dev: &VulkanDevice) -> Result<Arc<Kernel>> {
-    product_kernel(dev, "coop_f16", include_bytes!("coop.spv"))
+    product_kernel(dev, "coop_f16", 3, 16, include_bytes!("coop.spv"))
 }
 
 pub(super) fn bf16_kernel(dev: &VulkanDevice) -> Result<Arc<Kernel>> {
-    product_kernel(dev, "shuffle_bf16", include_bytes!("bf16_gemv.spv"))
+    product_kernel(dev, "shuffle_bf16", 3, 16, include_bytes!("bf16_gemv.spv"))
 }
 
 pub(super) fn q8_kernel(dev: &VulkanDevice) -> Result<Arc<Kernel>> {
-    product_kernel(dev, "shuffle_q8", include_bytes!("q8_shuffle.spv"))
+    product_kernel(dev, "shuffle_q8", 4, 36, include_bytes!("q8_shuffle.spv"))
 }
 
-fn product_kernel(dev: &VulkanDevice, key: &str, bytes: &[u8]) -> Result<Arc<Kernel>> {
-    let mut cache = dev
-        .ctx()
-        .kernels
-        .lock()
-        .map_err(|_| Error::Msg("vulkan: kernel cache poisoned".into()))?;
-
-    if let Some(k) = cache.get(key) {
-        return Ok(k.clone());
-    }
-    let words = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
-        .collect::<Vec<_>>();
-    let q8 = key == "shuffle_q8";
-    let mut kernel = if q8 {
-        Kernel::new(dev, &words, 4, 36)?
-    } else {
-        Kernel::new(dev, &words, 3, 16)?
-    };
-    kernel.q8 = q8;
-    let kernel = Arc::new(kernel);
-    cache.insert(key.to_owned(), kernel.clone());
-    Ok(kernel)
+fn product_kernel(
+    dev: &VulkanDevice,
+    key: &str,
+    bindings: u32,
+    push_size: u32,
+    bytes: &[u8],
+) -> Result<Arc<Kernel>> {
+    cached_kernel(dev, key, bindings, push_size, || {
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect())
+    })
 }
 
 /// Returns the cached kernel `key`, compiling `source()` on first use.
@@ -664,368 +650,94 @@ pub(crate) fn kernel(
     push_size: u32,
     source: impl FnOnce() -> String,
 ) -> Result<Arc<Kernel>> {
+    cached_kernel(dev, key, bindings, push_size, || {
+        let src = source();
+        let (disk_path, cached_spv) = load_spirv_disk(&src);
+        if let Some(words) = cached_spv {
+            return Ok(words);
+        }
+        let words = glsl_to_spirv(&src)?;
+        if let Some(path) = &disk_path {
+            save_spirv_disk(path, &words);
+        }
+        Ok(words)
+    })
+}
+
+// Only failures before encoding can decline a kernel. Do not classify errors
+// by parsing driver strings or let a failed wait turn into a CPU retry.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct KernelUnavailable(Error);
+
+fn unavailable(error: Error) -> Error {
+    Error::WrappedContext {
+        wrapped: Box::new(KernelUnavailable(error)),
+        context: "vulkan kernel unavailable".into(),
+    }
+}
+
+fn cached_kernel(
+    dev: &VulkanDevice,
+    key: &str,
+    bindings: u32,
+    push_size: u32,
+    spirv: impl FnOnce() -> Result<Vec<u32>>,
+) -> Result<Arc<Kernel>> {
     let ctx = dev.ctx();
     let mut cache = ctx
         .kernels
         .lock()
         .map_err(|_| Error::Msg("vulkan: kernel cache poisoned".into()))?;
+    ctx.check_batch_error()?;
     if let Some(k) = cache.get(key) {
+        if k.bindings != bindings || k.push_size != push_size {
+            crate::bail!("vulkan: kernel {key} layout differs from cached pipeline")
+        }
         return Ok(k.clone());
     }
-    // Validate before vkCreatePipelineLayout, including devices with small
-    // descriptor limits. The per-device cache only holds validated kernels.
     let limits = dev.limits();
-    if bindings > limits.max_storage_bindings || push_size > limits.max_push_constants_size {
-        crate::bail!("vulkan: kernel {key} exceeds device descriptor or push constant limits")
+    if bindings > limits.max_storage_bindings
+        || bindings > MAX_BINDINGS
+        || push_size > limits.max_push_constants_size
+    {
+        ctx.diagnostics.kernel_unavailable();
+        return Err(unavailable(Error::Msg(format!(
+            "kernel {key} exceeds device descriptor or push constant limits"
+        ))));
     }
-    let src = source();
-    let (disk_path, cached_spv) = load_spirv_disk(&src);
-    let spirv = match cached_spv {
-        Some(w) => w,
-        None => {
-            let w = glsl_to_spirv(&src)?;
-            if let Some(p) = &disk_path {
-                save_spirv_disk(p, &w);
-            }
-            w
+    let mut kernel = match spirv().and_then(|words| Kernel::new(dev, &words, bindings, push_size)) {
+        Ok(k) => k,
+        Err(err) => {
+            ctx.check_batch_error()?;
+            ctx.diagnostics.kernel_unavailable();
+            return Err(unavailable(err));
         }
     };
-    let k = Arc::new(Kernel::new(dev, &spirv, bindings, push_size)?);
+    // Classify once when compiling, never by inspecting tensors at dispatch.
+    kernel.fused = key.starts_with("fused_")
+        || key.starts_with("sdpa_")
+        || key.starts_with("rotary_qk_")
+        || key.starts_with("sum_tensors_")
+        || matches!(
+            key,
+            "residual_norm_fp16"
+                | "swiglu6"
+                | "swiglu24"
+                | "snake_f16"
+                | "masked_sign_scale"
+                | "sample50"
+        );
+    let k = Arc::new(kernel);
     cache.insert(key.to_string(), k.clone());
     Ok(k)
 }
 
-/// Reusable command buffer, descriptor pool and fence. Guarded by the
-/// context's `exec` mutex, which also serializes access to the queue.
-///
-/// Dispatches are recorded lazily into `cmd` with compute/transfer pipeline
-/// barriers between consecutive ops, and flushed in a single `vkQueueSubmit`
-/// on host readback (`VulkanStorage::ensure_host_visible`), `synchronize()`,
-/// `run_ops_sync`, or when the batch reaches `MAX_SETS` dispatches.
-pub(crate) struct ExecState {
-    replay: replay::Cache,
-    graph: Option<graph::Trace>,
-    capture: Option<std::thread::ThreadId>,
-    replay_frame: bool,
-    pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    desc_pool: vk::DescriptorPool,
-    // Kernel::new constructs identical compute/storage layouts for each
-    // binding count. Never update a set twice within a pending submission.
-    sets: [Vec<vk::DescriptorSet>; MAX_BINDINGS as usize + 1],
-    cursors: [usize; MAX_BINDINGS as usize + 1],
-    allocated: u32,
-    fence: vk::Fence,
-    recording: bool,
-    recorded_dispatches: u32,
-    recorded_flops: u64,
-    active_epoch: u64,
-    // Keep both readers and writers until the batch is submitted. A CPU
-    // overwrite also has to wait for commands that only read the old value.
-    pending_buffers: std::collections::HashSet<vk::Buffer>,
-}
-
-impl ExecState {
-    pub(crate) fn new(device: &ash::Device, queue_family: u32, max_bindings: u32) -> Result<Self> {
-        let err = |what: &str, e: vk::Result| Error::Msg(format!("vulkan {what} failed: {e:?}"));
-        let pool = unsafe {
-            device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(queue_family)
-                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                None,
-            )
-        }
-        .map_err(|e| err("create_command_pool", e))?;
-        let cmd = match unsafe {
-            device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-        } {
-            Ok(c) => c[0],
-            Err(e) => {
-                unsafe { device.destroy_command_pool(pool, None) };
-                return Err(err("allocate_command_buffers", e));
-            }
-        };
-        let bindings_per_set = max_bindings.clamp(8, MAX_BINDINGS);
-        let sizes = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: bindings_per_set * MAX_SETS * 2,
-        }];
-        let desc_pool = match unsafe {
-            device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(MAX_SETS * 2)
-                    .pool_sizes(&sizes),
-                None,
-            )
-        } {
-            Ok(p) => p,
-            Err(e) => {
-                unsafe { device.destroy_command_pool(pool, None) };
-                return Err(err("create_descriptor_pool", e));
-            }
-        };
-        let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
-            Ok(f) => f,
-            Err(e) => {
-                unsafe {
-                    device.destroy_descriptor_pool(desc_pool, None);
-                    device.destroy_command_pool(pool, None);
-                }
-                return Err(err("create_fence", e));
-            }
-        };
-        Ok(Self {
-            pool,
-            cmd,
-            desc_pool,
-            sets: Default::default(),
-            cursors: Default::default(),
-            allocated: 0,
-            fence,
-            recording: false,
-            recorded_dispatches: 0,
-            recorded_flops: 0,
-            active_epoch: 0,
-            replay: Default::default(),
-            graph: graph::Trace::enabled(),
-            capture: None,
-            replay_frame: false,
-            pending_buffers: Default::default(),
-        })
-    }
-
-    pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) {
-        unsafe {
-            self.replay.destroy(device);
-            device.destroy_fence(self.fence, None);
-            device.destroy_descriptor_pool(self.desc_pool, None);
-            device.destroy_command_pool(self.pool, None);
-        }
-    }
-}
-
-mod frame;
-mod graph;
-pub use frame::{capture_frame, Frame};
-mod replay;
-
-fn emit_gpu_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
-    let all_writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
-    let all_stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-    let b = [vk::MemoryBarrier::default()
-        .src_access_mask(all_writes)
-        .dst_access_mask(
-            vk::AccessFlags::SHADER_READ
-                | vk::AccessFlags::SHADER_WRITE
-                | vk::AccessFlags::TRANSFER_READ
-                | vk::AccessFlags::TRANSFER_WRITE,
-        )];
-    unsafe {
-        d.cmd_pipeline_barrier(
-            cmd,
-            all_stages,
-            all_stages,
-            vk::DependencyFlags::empty(),
-            &b,
-            &[],
-            &[],
-        );
-    }
-}
-
-fn prepare(dev: &VulkanDevice, exec: &mut ExecState, reusable: bool) -> Result<()> {
-    let d = dev.device();
-    unsafe {
-        d.reset_command_buffer(exec.cmd, vk::CommandBufferResetFlags::empty())
-            .map_err(|e| vk_err(dev, "reset_command_buffer", e))?;
-        // The preceding fence has signalled and the primary was reset.
-        // Reserve one complete batch even if its layout mix changes.
-        if exec.allocated > MAX_SETS || (exec.capture.is_some() && exec.allocated > 0) {
-            d.reset_descriptor_pool(exec.desc_pool, vk::DescriptorPoolResetFlags::empty())
-                .map_err(|e| vk_err(dev, "reset_descriptor_pool", e))?;
-            for sets in &mut exec.sets {
-                sets.clear();
-            }
-            exec.allocated = 0;
-        }
-        exec.cursors.fill(0);
-        exec.replay.refresh(dev, exec.pool);
-        d.begin_command_buffer(
-            exec.cmd,
-            &vk::CommandBufferBeginInfo::default().flags(if reusable {
-                vk::CommandBufferUsageFlags::empty()
-            } else {
-                vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
-            }),
-        )
-        .map_err(|e| vk_err(dev, "begin_command_buffer", e))?;
-    }
-    Ok(())
-}
-fn begin_batch_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<()> {
-    let ctx = dev.ctx();
-    ctx.check_batch_error()?;
-    if exec.graph.is_none() {
-        prepare(dev, exec, exec.capture.is_some())?;
-    }
-    let epoch = ctx.batch_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    exec.recording = true;
-    exec.recorded_dispatches = 0;
-    exec.recorded_flops = 0;
-    exec.active_epoch = epoch;
-    ctx.has_pending_gpu_work.store(true, Ordering::Release);
-    Ok(())
-}
-
-/// Submits the open command batch while holding `exec`, waits for completion, advances
-/// `completed_epoch`, and extracts deferred buffers whose epoch has finished so the caller can
-/// recycle them after dropping `exec`. Failed batches poison subsequent operations.
-fn flush_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<Vec<super::PooledBuffer>> {
-    let ctx = dev.ctx();
-    ctx.check_batch_error()?;
-    if !exec.recording {
-        return Ok(Vec::new());
-    }
-    let d = dev.device();
-    let cmd = exec.cmd;
-    let epoch = exec.active_epoch;
-    let all_writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
-    let all_stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-    // The exec mutex remains held through the fence wait.
-    exec.capture = None;
-    exec.pending_buffers.clear();
-    exec.recording = false;
-    exec.recorded_dispatches = 0;
-    exec.recorded_flops = 0;
-
-    let res: Result<()> = (|| unsafe {
-        let hit = if exec.replay_frame {
-            true
-        } else if let Some(trace) = &mut exec.graph {
-            trace.finish(ctx.gpu.raw_epoch.load(Ordering::Acquire))
-        } else {
-            false
-        };
-        if !hit {
-            if exec.graph.is_some() {
-                prepare(dev, exec, true)?;
-                let steps = std::mem::take(&mut exec.graph.as_mut().unwrap().last);
-                for step in &steps {
-                    emit(dev, exec, &[step.op()])?;
-                }
-                exec.graph.as_mut().unwrap().last = steps;
-            }
-            let host = [vk::MemoryBarrier::default()
-                .src_access_mask(all_writes)
-                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE)];
-            d.cmd_pipeline_barrier(
-                cmd,
-                all_stages,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &host,
-                &[],
-                &[],
-            );
-            d.end_command_buffer(cmd)
-                .map_err(|e| vk_err(dev, "end_command_buffer", e))?;
-        }
-        let cmds = [cmd];
-        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-        d.queue_submit(ctx.queue, &submit, exec.fence)
-            .map_err(|e| vk_err(dev, "queue_submit", e))?;
-        let mut done = false;
-        let spin = spin_us();
-        if spin > 0 {
-            let t0 = std::time::Instant::now();
-            while t0.elapsed().as_micros() < spin as u128 {
-                match d.get_fence_status(exec.fence) {
-                    Ok(true) => {
-                        done = true;
-                        break;
-                    }
-                    Ok(false) => std::hint::spin_loop(),
-                    Err(_) => break,
-                }
-            }
-        }
-        let wait = if done {
-            Ok(())
-        } else {
-            d.wait_for_fences(&[exec.fence], true, u64::MAX)
-        };
-        wait.map_err(|e| vk_err(dev, "wait_for_fences", e))?;
-        d.reset_fences(&[exec.fence])
-            .map_err(|e| vk_err(dev, "reset_fences", e))?;
-        Ok(())
-    })();
-
-    SUBMIT_COUNT.fetch_add(1, Ordering::Relaxed);
-    if let Err(e) = res {
-        // Publish the sticky error before allowing any other host access.
-        // If even the idle wait fails, keep the epoch pending until teardown.
-        ctx.record_batch_error(e.to_string());
-        if unsafe { d.device_wait_idle() }.is_ok() {
-            ctx.has_pending_gpu_work.store(false, Ordering::Release);
-            ctx.completed_epoch.store(epoch, Ordering::Release);
-        }
-        return Err(e);
-    }
-    ctx.completed_epoch.store(epoch, Ordering::Release);
-    ctx.has_pending_gpu_work.store(false, Ordering::Release);
-    Ok(ctx.take_deferred_completed(epoch))
-}
-
-/// Submits any lazily recorded dispatches and waits for the fence to complete,
-/// then recycles any storages dropped while the batch was pending.
-pub(crate) fn flush(dev: &VulkanDevice) -> Result<()> {
-    flush_for(dev, None)
-}
-
-/// A CPU fallback reading an unrelated tensor need not drain the device queue.
-/// Explicit synchronization and scratch releases still wait for every command.
-pub(super) fn flush_for(dev: &VulkanDevice, buffer: Option<vk::Buffer>) -> Result<()> {
-    let ctx = dev.ctx();
-    if !ctx.has_pending_gpu_work.load(Ordering::Acquire) {
-        return ctx.check_batch_error();
-    }
-    let (to_recycle, host_wait) = {
-        let mut exec = ctx
-            .exec
-            .lock()
-            .map_err(|_| Error::Msg("vulkan: exec state poisoned".into()))?;
-        if buffer.is_some_and(|b| !exec.pending_buffers.contains(&b)) {
-            return ctx.check_batch_error();
-        }
-        let host_wait = buffer.is_some() && exec.recording;
-        let buffers = flush_locked(dev, &mut exec)?;
-        if host_wait {
-            HOST_WAITS.fetch_add(1, Ordering::Relaxed);
-        }
-        (buffers, host_wait)
-    };
-    if !to_recycle.is_empty() {
-        ctx.recycle_buffers(to_recycle);
-    }
-    // Symbolization is expensive. Only diagnose real host waits, outside
-    // the command buffer lock and independently of fallback logging.
-    if host_wait {
-        static TRACE: OnceLock<bool> = OnceLock::new();
-        if *TRACE.get_or_init(|| env_flag(&["CANDLE_VULKAN_TRACE_WAITS"]).unwrap_or(false)) {
-            eprintln!(
-                "vulkan host wait: {:?}",
-                std::backtrace::Backtrace::force_capture()
-            );
-        }
-    }
-    Ok(())
-}
+#[path = "executor.rs"]
+mod executor;
+pub(crate) use executor::{
+    flush, flush_for, run_ops, run_ops_sync, run_ops_with_flops, wait_idle, ExecState,
+};
 
 /// Records one dispatch of `k` over `buffers` into the active command batch.
 /// Flushes automatically on batch overflow, host readback, or `CANDLE_VULKAN_SYNC_SUBMIT=1`.
@@ -1048,7 +760,7 @@ pub(crate) fn run_with_flops(
     est_flops: u64,
 ) -> Result<()> {
     if groups.contains(&0) {
-        return Ok(());
+        return dev.ctx().check_batch_error();
     }
     let binds = storage_bindings(dev, buffers)?;
     let op = Op::Dispatch {
@@ -1095,261 +807,6 @@ pub(crate) enum Op<'a> {
         groups: [u32; 3],
     },
     Barrier,
-}
-
-fn spin_us() -> u64 {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("CANDLE_VULKAN_SPIN_US")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(1000)
-    })
-}
-
-fn emit(dev: &VulkanDevice, exec: &mut ExecState, ops: &[Op<'_>]) -> Result<()> {
-    let ctx = dev.ctx();
-    let d = dev.device();
-    let cmd = exec.cmd;
-    let command_pool = exec.pool;
-    unsafe {
-        for op in ops {
-            match op {
-                Op::Copy {
-                    src,
-                    src_off,
-                    dst,
-                    dst_off,
-                    size,
-                } => {
-                    if *size > 0 {
-                        d.cmd_copy_buffer(
-                            cmd,
-                            *src,
-                            *dst,
-                            &[vk::BufferCopy {
-                                src_offset: *src_off,
-                                dst_offset: *dst_off,
-                                size: *size,
-                            }],
-                        );
-                    }
-                }
-                Op::Barrier => emit_gpu_barrier(d, cmd),
-                Op::Dispatch {
-                    kernel,
-                    binds,
-                    push,
-                    groups,
-                } => {
-                    let allocate_set = |pool| -> Result<vk::DescriptorSet> {
-                        let set_layouts = [kernel.set_layout];
-                        let set = d
-                            .allocate_descriptor_sets(
-                                &vk::DescriptorSetAllocateInfo::default()
-                                    .descriptor_pool(pool)
-                                    .set_layouts(&set_layouts),
-                            )
-                            .map_err(|e| vk_err(dev, "allocate_descriptor_sets", e))?[0];
-
-                        Ok(set)
-                    };
-                    let dispatch = |cmd, set| -> Result<()> {
-                        // Consecutive binding updates are valid because all
-                        // bindings have identical type, stages and flags.
-                        if !binds.is_empty() {
-                            let write = vk::WriteDescriptorSet::default()
-                                .dst_set(set)
-                                .dst_binding(0)
-                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                .buffer_info(binds);
-                            d.update_descriptor_sets(&[write], &[]);
-                        }
-                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
-                        d.cmd_bind_descriptor_sets(
-                            cmd,
-                            vk::PipelineBindPoint::COMPUTE,
-                            kernel.layout,
-                            0,
-                            &[set],
-                            &[],
-                        );
-                        if !push.is_empty() {
-                            d.cmd_push_constants(
-                                cmd,
-                                kernel.layout,
-                                vk::ShaderStageFlags::COMPUTE,
-                                0,
-                                push,
-                            );
-                        }
-                        d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
-                        Ok(())
-                    };
-                    // Only Q8 dispatches with both activations in the same
-                    // raw scratch allocation have stable buffer bindings.
-                    if kernel.q8
-                        && ctx.replay_q8
-                        && exec.graph.is_none()
-                        && binds[0].buffer == binds[3].buffer
-                        && exec.replay.execute(
-                            dev,
-                            command_pool,
-                            cmd,
-                            binds,
-                            push,
-                            *groups,
-                            |cmd, pool| dispatch(cmd, allocate_set(pool)?),
-                        )?
-                    {
-                        continue;
-                    }
-                    let count = binds.len();
-                    let cursor = exec.cursors[count];
-                    let set = if let Some(set) = exec.sets[count].get(cursor) {
-                        *set
-                    } else {
-                        let set = allocate_set(exec.desc_pool)?;
-                        exec.sets[count].push(set);
-                        exec.allocated += 1;
-                        set
-                    };
-                    exec.cursors[count] += 1;
-                    dispatch(cmd, set)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn record_ops(dev: &VulkanDevice, ops: &[Op<'_>], force_flush: bool, est_flops: u64) -> Result<()> {
-    let limits = dev.limits();
-    let mut dispatches = 0u32;
-    for op in ops {
-        if let Op::Dispatch {
-            kernel,
-            binds,
-            push,
-            groups,
-        } = op
-        {
-            dispatches += 1;
-            if binds.len() as u32 != kernel.bindings || push.len() as u32 != kernel.push_size {
-                crate::bail!("vulkan dispatch: binding/push constant mismatch")
-            }
-            for (i, g) in groups.iter().enumerate() {
-                if *g == 0 || *g > limits.max_workgroup_count[i] {
-                    crate::bail!("vulkan dispatch: {g} workgroups on axis {i} out of range")
-                }
-            }
-            for b in binds {
-                if b.range == 0 || b.range > limits.max_storage_buffer_range {
-                    crate::bail!(
-                        "vulkan dispatch: binding of {} bytes outside maxStorageBufferRange",
-                        b.range
-                    )
-                }
-            }
-        }
-    }
-    if dispatches > MAX_SETS {
-        crate::bail!("vulkan run_ops: {dispatches} dispatches exceed {MAX_SETS} per submission")
-    }
-    if ops.is_empty() {
-        return if force_flush { flush(dev) } else { Ok(()) };
-    }
-    let ctx = dev.ctx();
-    let d = dev.device();
-    // Also return buffers from a completed batch if recording the next
-    // batch fails. Drop after releasing the queue mutex.
-    struct Recycle<'a>(&'a super::VulkanContext, Vec<super::PooledBuffer>);
-    impl Drop for Recycle<'_> {
-        fn drop(&mut self) {
-            self.0.recycle_buffers(std::mem::take(&mut self.1));
-        }
-    }
-    let mut completed = Recycle(ctx, Vec::new());
-    {
-        let mut exec = ctx
-            .exec
-            .lock()
-            .map_err(|_| Error::Msg("vulkan: exec state poisoned".into()))?;
-        if exec
-            .capture
-            .is_some_and(|id| id != std::thread::current().id())
-        {
-            exec.capture = None;
-        }
-        let budget = adaptive_batch_flops(dev);
-        let flops_overflow = exec.recording
-            && exec.recorded_flops > 0
-            && exec.recorded_flops.saturating_add(est_flops) > budget;
-        if exec.recording
-            && (exec.recorded_dispatches.saturating_add(dispatches)
-                > if exec.capture.is_some() {
-                    MAX_SETS * 2
-                } else {
-                    MAX_SETS
-                }
-                || (flops_overflow && exec.capture.is_none()))
-        {
-            completed.1.extend(flush_locked(dev, &mut exec)?);
-        }
-        if !exec.recording {
-            begin_batch_locked(dev, &mut exec)?;
-        } else if exec.graph.is_none() {
-            emit_gpu_barrier(d, exec.cmd);
-        }
-        for op in ops {
-            match op {
-                Op::Copy { src, dst, .. } => exec.pending_buffers.extend([*src, *dst]),
-                Op::Dispatch { binds, .. } => {
-                    exec.pending_buffers.extend(binds.iter().map(|b| b.buffer))
-                }
-                Op::Barrier => (),
-            }
-        }
-        exec.recorded_dispatches += dispatches;
-        if let Some(trace) = &mut exec.graph {
-            trace.append(ops);
-        } else {
-            emit(dev, &mut exec, ops)?;
-        }
-        exec.recorded_flops = exec.recorded_flops.saturating_add(est_flops);
-        NATIVE_EXEC.fetch_add(dispatches as usize, Ordering::Relaxed);
-        if force_flush || sync_submit_enabled() {
-            completed.1.extend(flush_locked(dev, &mut exec)?);
-        }
-    }
-    Ok(())
-}
-
-/// Records `ops` into the active command batch (deferred submit).
-pub(crate) fn run_ops(dev: &VulkanDevice, ops: &[Op<'_>]) -> Result<()> {
-    record_ops(dev, ops, false, 0)
-}
-
-/// Records `ops` into the active command batch with a FLOPs hint for iGPU watchdog budgeting.
-pub(crate) fn run_ops_with_flops(dev: &VulkanDevice, ops: &[Op<'_>], est_flops: u64) -> Result<()> {
-    record_ops(dev, ops, false, est_flops)
-}
-
-/// Records `ops` and flushes immediately (required when host staging buffers are read or
-/// overwritten right after this call).
-pub(crate) fn run_ops_sync(dev: &VulkanDevice, ops: &[Op<'_>]) -> Result<()> {
-    record_ops(dev, ops, true, 0)
-}
-
-pub(crate) fn wait_idle(dev: &VulkanDevice) -> Result<()> {
-    flush(dev)?;
-    let ctx = dev.ctx();
-    let _exec = ctx
-        .exec
-        .lock()
-        .map_err(|_| Error::Msg("vulkan: exec state poisoned".into()))?;
-    unsafe { dev.device().queue_wait_idle(ctx.queue) }
-        .map_err(|e| vk_err(dev, "queue_wait_idle", e))
 }
 
 struct Push(Vec<u8>);
@@ -1462,13 +919,18 @@ fn ready_size(s: &VulkanStorage, n: usize) -> bool {
     n > 0 && batch_continuation_enabled(&s.device)
 }
 
-/// Runs `f` and turns an error into a CPU fallback.
+/// Only decline a kernel that could not be prepared.
 fn attempt<T>(op: &str, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
     match f() {
         Ok(v) => Ok(Some(v)),
         Err(e) => {
-            log_fallback(op, &e);
-            Ok(None)
+            if matches!(&e, Error::WrappedContext { wrapped, .. } if wrapped.is::<KernelUnavailable>())
+            {
+                log_fallback(op, &e);
+                Ok(None)
+            } else {
+                Err(e)
+            }
         }
     }
 }
@@ -1983,6 +1445,10 @@ pub(crate) fn copy_strided(
     if src_end > src.numel || dst_end > dst.numel {
         crate::bail!("Vulkan strided copy exceeds tensor storage")
     }
+    src.device
+        .ctx()
+        .diagnostics
+        .logical_copy(n.saturating_mul(super::elem_size(src.dtype)));
     if !can_copy(src, dst, n) || !fits_u32(src_end) || !fits_u32(dst_end) {
         return Ok(false);
     }
@@ -1993,20 +1459,17 @@ pub(crate) fn copy_strided(
         && (dst_offset * esz).is_multiple_of(4)
         && (n * esz).is_multiple_of(4)
     {
-        return attempt("copy_strided_dma", || {
-            run_ops(
-                dev,
-                &[Op::Copy {
-                    src: src.buffer,
-                    src_off: (src_l.start_offset() * esz) as u64,
-                    dst: dst.buffer,
-                    dst_off: (dst_offset * esz) as u64,
-                    size: (n * esz) as u64,
-                }],
-            )?;
-            Ok(true)
-        })
-        .map(|o| o.unwrap_or(false));
+        run_ops(
+            dev,
+            &[Op::Copy {
+                src: src.buffer,
+                src_off: (src_l.start_offset() * esz) as u64,
+                dst: dst.buffer,
+                dst_off: (dst_offset * esz) as u64,
+                size: (n * esz) as u64,
+            }],
+        )?;
+        return Ok(true);
     }
     if esz == 2
         && (!dst_offset.is_multiple_of(2) || (!n.is_multiple_of(2) && dst_offset + n != dst.numel))
@@ -2087,6 +1550,10 @@ pub(crate) fn copy2d(
     if !in_bounds(ss, so, src.numel) || !in_bounds(ds, dest, dst.numel) {
         crate::bail!("Vulkan copy2d exceeds tensor storage")
     }
+    dev.ctx().diagnostics.logical_copy(
+        rows.saturating_mul(width)
+            .saturating_mul(super::elem_size(src.dtype)),
+    );
     if ds < width || !can_copy(src, dst, rows.saturating_mul(width)) {
         return Ok(false);
     }
@@ -2966,11 +2433,22 @@ mod extra_tests {
     use super::*;
 
     #[test]
+    fn only_preparation_failures_allow_a_fallback() {
+        let miss = attempt::<()>("unavailable", || {
+            Err(unavailable(Error::Msg("compile".into())))
+        });
+        assert!(matches!(miss, Ok(None)));
+        let failed = attempt::<()>("dispatch", || Err(Error::Msg("wait failed".into())));
+        assert!(failed.is_err());
+    }
+
+    #[test]
     #[ignore = "requires a Vulkan device and exclusive access to its context"]
     fn reject_invalid_kernels_and_propagate_batch_failure() -> Result<()> {
         let device = crate::Device::new_vulkan(0)?;
         let vk = device.as_vulkan_device()?;
         let x = crate::Tensor::from_slice(&[1f32], 1, &device)?;
+        let before = vk.diagnostics();
         for (bindings, push) in [
             (vk.max_storage_bindings() + 1, 0),
             (1, vk.limits().max_push_constants_size + 4),
@@ -2981,6 +2459,13 @@ mod extra_tests {
             .is_err());
         }
 
+        let after = vk.diagnostics();
+        assert_eq!(
+            after.kernel_preparation_failures - before.kernel_preparation_failures,
+            2
+        );
+        assert_eq!(after.host_fallbacks, before.host_fallbacks);
+        assert_eq!(after.submissions, before.submissions);
         vk.ctx().record_batch_error("simulated failure".into());
         for err in [
             x.to_vec1::<f32>().unwrap_err(),

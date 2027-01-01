@@ -740,7 +740,7 @@ fn portable_speech_reductions_and_broadcast_mask() -> candle_core::Result<()> {
 }
 
 #[test]
-#[ignore = "requires a Vulkan device, set CANDLE_VULKAN_TALL_GEMM=1 to test tiled dispatch"]
+#[ignore = "requires a Vulkan device"]
 fn portable_audio_tiles_tails_and_ties() -> Result<()> {
     let dev = Device::new_vulkan(0)?;
     let (m, n, k) = (513, 128, 64);
@@ -749,11 +749,7 @@ fn portable_audio_tiles_tails_and_ties() -> Result<()> {
     let expected = input.matmul(&rhs)?.flatten_all()?.to_vec1::<f32>()?;
     let input = input.to_dtype(DType::F16)?.to_device(&dev)?;
     let rhs = rhs.to_dtype(DType::F16)?.to_device(&dev)?;
-    let before = shaders::native_exec_count();
     let out = input.matmul(&rhs)?;
-    if std::env::var("CANDLE_VULKAN_TALL_GEMM").as_deref() == Ok("1") {
-        assert!(shaders::native_exec_count() > before);
-    }
     for (i, (a, b)) in out
         .to_dtype(DType::F32)?
         .flatten_all()?

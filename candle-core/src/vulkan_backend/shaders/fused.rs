@@ -1,5 +1,6 @@
 //! Inference-only activation and split-half rotary kernels. Each invocation
 //! owns the whole output word, including the final odd half element.
+use super::super::ops;
 use super::*;
 use crate::{Shape, Storage, Tensor};
 
@@ -99,33 +100,38 @@ fn dispatch(
     rows: usize,
     shape: Shape,
 ) -> Result<Option<Tensor>> {
-    let n = shape.elem_count();
     if !x.device().is_vulkan()
-        || n == 0
+        || ops::count(x.dims()).is_none()
+        || ops::count(w.dims()).is_none()
         || x.track_op()
         || w.track_op()
-        || !matches!(x.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        || !ops::float(x.dtype())
         || !x.is_contiguous()
         || !w.is_contiguous()
     {
         return Ok(None);
     }
     let xs = x.storage();
-    let ws = (!std::ptr::eq(x, w)).then(|| w.storage());
+    let ws = (!x.same_storage(w)).then(|| w.storage());
     let (Storage::Vulkan(a), Storage::Vulkan(b)) = (&*xs, ws.as_deref().unwrap_or(&xs)) else {
         return Ok(None);
     };
     let dev = &a.device;
-    let limit = dev.limits().max_storage_buffer_range as usize;
-    if !std::ptr::eq(dev.ctx(), b.device.ctx())
-        || !conv_enabled(dev)
-        || exec_mode() != ExecMode::Auto
-        || !dev.ctx().native_ok.load(Ordering::Relaxed)
-        || [(a, x), (b, w)].iter().any(|(buf, v)| {
-            buf.capacity_bytes > limit
-                || span(v.layout()) > buf.numel
-                || !fits_u32(span(v.layout()))
-        })
+    let Some(n) = ops::output(dev.limits(), x.dtype(), shape.dims()) else {
+        return Ok(None);
+    };
+    let param_dtype = if matches!(op, OpKind::Gate) {
+        x.dtype()
+    } else {
+        DType::F32
+    };
+    let lanes = 4 / x.dtype().size_in_bytes();
+    let grid = ops::linear_grid(dev.limits(), n, 128 * lanes);
+    if exec_mode() != ExecMode::Auto
+        || !ops::native(dev)
+        || !ops::view(dev, a, x.dtype(), x.layout())
+        || !ops::view(dev, b, param_dtype, w.layout())
+        || !ops::supports(dev.limits(), grid, 128, 0, 3, 20)
     {
         return Ok(None);
     }
@@ -138,16 +144,7 @@ fn dispatch(
         .u(w.layout().start_offset())
         .u(width)
         .u(rows);
-    let words = if x.dtype() == DType::F32 {
-        n
-    } else {
-        n.div_ceil(2)
-    };
-    let groups = words
-        .div_ceil(128)
-        .min(65535)
-        .min(dev.limits().max_workgroup_count[0] as usize);
-    run(dev, &k, &[a, b, &y], &pc.0, [groups as u32, 1, 1])?;
+    run(dev, &k, &[a, b, &y], &pc.0, grid)?;
     Ok(Some(crate::tensor::from_storage(
         Storage::Vulkan(y),
         shape,

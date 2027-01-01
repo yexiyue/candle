@@ -1,9 +1,8 @@
 //! Direct 1-D cross-correlation and its transpose. A dispatch spans all groups.
 //! One invocation owns a whole output word, including the tail of odd F16/BF16 tensors.
-use super::{shaders, VulkanStorage};
+use super::{ops, shaders, VulkanStorage};
 use crate::conv::{ParamsConv1D, ParamsConvTranspose1D};
 use crate::{DType, Layout, Result};
-use std::sync::atomic::Ordering;
 
 pub(crate) enum Conv<'a> {
     Forward(&'a ParamsConv1D),
@@ -120,24 +119,23 @@ pub(crate) fn grouped(
     let (crate::Storage::Vulkan(input), crate::Storage::Vulkan(kernel)) = (&*xs, &*ws) else {
         return Ok(None);
     };
-    let (width, out_per_group, in_per_group) = match conv {
-        Conv::Forward(p) => (p.l_out(), p.c_out, p.c_in),
-        Conv::Transposed(p) => (p.l_out(), p.c_out, p.c_in),
-    };
     let (batch, channels, _) = x.dims3()?;
-    let Some(groups) = channels.checked_div(in_per_group) else {
+    let (cin, cout) = match conv {
+        Conv::Forward(p) => (p.c_in, p.c_out),
+        Conv::Transposed(p) => (p.c_in, p.c_out),
+    };
+    let Some(out) = dispatch(input, x.layout(), kernel, w.layout(), conv)? else {
         return Ok(None);
     };
-    Ok(
-        dispatch(input, x.layout(), kernel, w.layout(), conv)?.map(|out| {
-            crate::tensor::from_storage(
-                crate::Storage::Vulkan(out),
-                (batch, groups * out_per_group, width),
-                crate::op::BackpropOp::none(),
-                false,
-            )
-        }),
-    )
+    // The dispatch checked the full product and all dimensions are nonzero.
+    let channels = channels / cin * cout;
+    let width = out.numel / (batch * channels);
+    Ok(Some(crate::tensor::from_storage(
+        crate::Storage::Vulkan(out),
+        (batch, channels, width),
+        crate::op::BackpropOp::none(),
+        false,
+    )))
 }
 
 pub(super) fn dispatch(
@@ -148,28 +146,88 @@ pub(super) fn dispatch(
     conv: Conv<'_>,
 ) -> Result<Option<VulkanStorage>> {
     let dev = &x.device;
-    // Convolutions are compute-heavy even on discrete devices where small maps run on host.
+    let limits = dev.limits();
+    let transpose = matches!(conv, Conv::Transposed(_));
+    let (batch, channels, width) = xl.shape().dims3()?;
+    let (a, b, taps) = wl.shape().dims3()?;
+    let (expected, cin, cout, step, pad, dilation, extra) = match conv {
+        Conv::Forward(p) => (
+            (p.b_size, p.l_in, p.k_size),
+            p.c_in,
+            p.c_out,
+            p.stride,
+            p.padding,
+            p.dilation,
+            0,
+        ),
+        Conv::Transposed(p) => (
+            (p.b_size, p.l_in, p.k_size),
+            p.c_in,
+            p.c_out,
+            p.stride,
+            p.padding,
+            p.dilation,
+            p.output_padding,
+        ),
+    };
+    if expected != (batch, width, taps)
+        || [width, taps, cin, cout, step, channels].contains(&0)
+        || !channels.is_multiple_of(cin)
+        || !std::ptr::eq(dev.ctx(), w.device.ctx())
+        || x.dtype != w.dtype
+    {
+        crate::bail!("invalid Vulkan conv1d parameters or operands")
+    }
+    let group_count = channels / cin;
+    let out_channels = group_count
+        .checked_mul(cout)
+        .ok_or_else(|| crate::Error::Msg("Vulkan conv1d channel overflow".into()))?;
+    if (a, b)
+        != if transpose {
+            (channels, cout)
+        } else {
+            (out_channels, cin)
+        }
+    {
+        crate::bail!("Vulkan conv1d channel mismatch")
+    }
+    // Check geometry before calling any unchecked l_out or narrowing shader constants.
+    let geometry = || {
+        let padding = pad.checked_mul(2)?;
+        let last_tap = (taps - 1).checked_mul(dilation)?;
+        let last = if transpose {
+            (width - 1)
+                .checked_mul(step)?
+                .checked_sub(padding)?
+                .checked_add(last_tap)?
+                .checked_add(extra)?
+        } else {
+            width
+                .checked_add(padding)?
+                .checked_sub(last_tap)?
+                .checked_sub(1)?
+                / step
+        };
+        Some((last.checked_add(1)?, last_tap))
+    };
+    let (out_width, last_tap) =
+        geometry().ok_or_else(|| crate::Error::Msg("invalid Vulkan conv1d output size".into()))?;
+    let dims = [batch, out_channels, out_width];
+    if batch != 0
+        && ops::count(&dims)
+            .and_then(|n| n.checked_mul(x.dtype.size_in_bytes()))
+            .is_none()
+    {
+        crate::bail!("Vulkan conv1d output overflow")
+    }
     if shaders::exec_mode() != shaders::ExecMode::Auto
-        || !dev.ctx().native_ok.load(Ordering::Relaxed)
-        || !shaders::conv_enabled(dev)
-        || !matches!(x.dtype, DType::F32 | DType::F16 | DType::BF16)
-        || dev.limits().max_invocations < 128
+        || !ops::native(dev)
+        || !ops::float(x.dtype)
+        || !ops::view(dev, x, x.dtype, xl)
+        || !ops::view(dev, w, x.dtype, wl)
     {
         return Ok(None);
     }
-    let transpose = matches!(conv, Conv::Transposed(_));
-    let (out_width, step, pad, dilation, cout) = match conv {
-        Conv::Forward(p) => (p.l_out(), p.stride, p.padding, p.dilation, p.c_out),
-        Conv::Transposed(p) => (p.l_out(), p.stride, p.padding, p.dilation, p.c_out),
-    };
-    let (batch, channels, width) = xl.shape().dims3()?;
-    let cin = match conv {
-        Conv::Forward(p) => p.c_in,
-        Conv::Transposed(p) => p.c_in,
-    };
-    let Some(group_count) = channels.checked_div(cin) else {
-        return Ok(None);
-    };
     // Batch-one audio decoders repeatedly read F32 filters across PCIe.
     // Let the existing host convolution handle those maps. Keep grouped
     // kernels on GPU to avoid splitting them into per-channel host calls.
@@ -181,22 +239,19 @@ pub(super) fn dispatch(
     {
         return Ok(None);
     }
-    let (a, b, taps) = wl.shape().dims3()?;
-    if !channels.is_multiple_of(cin)
-        || (a, b)
-            != if transpose {
-                (channels, cout)
-            } else {
-                (cout * group_count, cin)
-            }
-    {
-        crate::bail!("Vulkan conv1d channel mismatch")
+    let Some(n) = ops::output(limits, x.dtype, &dims) else {
+        return Ok(None);
+    };
+    let shifted = if transpose {
+        (out_width - 1).checked_add(pad)
+    } else {
+        (out_width - 1)
+            .checked_mul(step)
+            .and_then(|v| v.checked_add(last_tap))
+    };
+    if last_tap > u32::MAX as usize || shifted.is_none_or(|v| v > u32::MAX as usize) {
+        return Ok(None);
     }
-    let n = batch
-        .checked_mul(group_count)
-        .and_then(|v| v.checked_mul(cout))
-        .and_then(|v| v.checked_mul(out_width))
-        .ok_or_else(|| crate::Error::Msg("Vulkan conv1d output overflow".into()))?;
     let xs = xl.stride();
     let ws = wl.stride();
     let (wo, wi) = if transpose {
@@ -218,9 +273,9 @@ pub(super) fn dispatch(
         if group_count == 1 {
             0
         } else if transpose {
-            cin * wi
+            cin.saturating_mul(wi)
         } else {
-            cout * wo
+            cout.saturating_mul(wo)
         },
         xl.start_offset(),
         xs[0],
@@ -231,27 +286,21 @@ pub(super) fn dispatch(
         wi,
         ws[2],
     ];
-    let limit = dev.limits().max_storage_buffer_range as usize;
-    if n == 0
-        || width == 0
-        || taps == 0
-        || cin == 0
-        || step == 0
-        || args.iter().any(|&v| v > i32::MAX as usize)
-        || n > limit / x.dtype.size_in_bytes()
-        || x.capacity_bytes > limit
-        || w.capacity_bytes > limit
-        || shaders::span(xl) > x.numel
-        || shaders::span(wl) > w.numel
-        || (taps - 1) * dilation > u32::MAX as usize
-        || (out_width - 1) * step + (taps - 1) * dilation > u32::MAX as usize
-    {
+    if args.iter().any(|&v| v > i32::MAX as usize) {
         return Ok(None);
     }
     let push: Vec<_> = args
         .into_iter()
         .flat_map(|v| (v as u32).to_le_bytes())
         .collect();
+    let flops = (2 * n as u64)
+        .saturating_mul(cin as u64)
+        .saturating_mul(taps as u64);
+    let audio_grid = [
+        out_width.div_ceil(step).div_ceil(32) as u32,
+        (cout / 32) as u32,
+        step as u32,
+    ];
     if dev.ctx().fast_local
         && x.dtype == DType::F32
         && group_count == 1
@@ -260,8 +309,7 @@ pub(super) fn dispatch(
         && cout.is_multiple_of(32)
         && pad == 0
         && ((!transpose && step == 1) || (transpose && dilation == 1 && step <= 16))
-        && out_width.div_ceil(step).div_ceil(32) <= dev.limits().max_workgroup_count[0] as usize
-        && cout / 32 <= dev.limits().max_workgroup_count[1] as usize
+        && ops::supports(limits, audio_grid, 64, 2 * 256 * 4, 3, push.len() as u32)
     {
         let kernel = shaders::kernel(
             dev,
@@ -278,48 +326,33 @@ pub(super) fn dispatch(
             },
         )?;
         let y = dev.alloc_kernel_output(n, DType::F32)?;
-        let mut binds = vec![
-            super::qgpu::storage_bind(x),
-            super::qgpu::storage_bind(w),
-            super::qgpu::storage_bind(&y),
-        ];
-        if let Some(local) = super::qgpu::mirror_of(w, true) {
+        let mut binds = shaders::storage_bindings(dev, &[x, w, &y])?;
+        if let Some(local) = super::qgpu::mirror_of(w, true)? {
             binds[1].buffer = local.buffer;
         }
         let op = shaders::Op::Dispatch {
             kernel: &kernel,
             binds,
             push: push.into(),
-            groups: [
-                out_width.div_ceil(step).div_ceil(32) as u32,
-                (cout / 32) as u32,
-                step as u32,
-            ],
+            groups: audio_grid,
         };
-        shaders::run_ops_with_flops(
-            dev,
-            &[op],
-            (2 * n as u64)
-                .saturating_mul(cin as u64)
-                .saturating_mul(taps as u64)
-                / step as u64,
-        )?;
+        shaders::run_ops_with_flops(dev, &[op], flops / step as u64)?;
         return Ok(Some(y));
     }
     // Contiguous NCT codec layers. Edge layouts and other configurations
     // retain the general strided convolution.
-    if !transpose
+    let fast = if !transpose
         && x.dtype == DType::F16
         && step == 1
         && pad == 0
         && xl.is_contiguous()
         && wl.is_contiguous()
     {
-        let fast = if cin == 1 && cout == 1 && taps == 7 && out_width.is_multiple_of(2) {
+        if cin == 1 && cout == 1 && taps == 7 && out_width.is_multiple_of(2) {
             if out_width.is_multiple_of(4) && xl.start_offset().is_multiple_of(2) {
-                Some(("depthwise7x4_f16", include_str!("depthwise4.comp"), 512))
+                Some(("depthwise7x4_f16", include_str!("depthwise4.comp"), 128, 4))
             } else {
-                Some(("depthwise7_f16", include_str!("depthwise.comp"), 256))
+                Some(("depthwise7_f16", include_str!("depthwise.comp"), 128, 2))
             }
         } else if taps == 1
             && group_count == 1
@@ -329,27 +362,13 @@ pub(super) fn dispatch(
             && xl.start_offset().is_multiple_of(4)
             && wl.start_offset().is_multiple_of(4)
         {
-            Some(("pointwise4_f16", include_str!("pointwise.comp"), 1024))
+            Some(("pointwise4_f16", include_str!("pointwise.comp"), 64, 16))
         } else {
             None
-        };
-        if let Some((name, src, tile)) = fast {
-            let kernel = shaders::kernel(dev, name, 3, push.len() as u32, || src.to_owned())?;
-            let y = dev.alloc_kernel_output(n, x.dtype)?;
-            let groups = n
-                .div_ceil(tile)
-                .min(dev.limits().max_workgroup_count[0] as usize);
-            shaders::run_with_flops(
-                dev,
-                &kernel,
-                &[x, w, &y],
-                &push,
-                [groups as u32, 1, 1],
-                2 * n as u64 * cin as u64 * taps as u64,
-            )?;
-            return Ok(Some(y));
         }
-    }
+    } else {
+        None
+    };
     let dense = !transpose
         && group_count == 1
         && step == 1
@@ -359,23 +378,28 @@ pub(super) fn dispatch(
         && width >= 4
         && cout.is_multiple_of(4)
         && out_width.is_multiple_of(4);
-    let key = format!("conv1d_{transpose}_{dense}_{:?}", x.dtype);
-    let k = shaders::kernel(dev, &key, 3, push.len() as u32, || {
-        if dense {
-            dense_source(x.dtype)
-        } else {
-            source(x.dtype, transpose)
-        }
-    })?;
+    let (threads, lanes) = match fast {
+        Some((_, _, threads, lanes)) => (threads, lanes),
+        None if dense => (64, 16),
+        None => (128, 4 / x.dtype.size_in_bytes()),
+    };
+    let grid = ops::linear_grid(limits, n, threads as usize * lanes);
+    if !ops::supports(limits, grid, threads, 0, 3, push.len() as u32) {
+        return Ok(None);
+    }
+    let k = if let Some((name, src, ..)) = fast {
+        shaders::kernel(dev, name, 3, push.len() as u32, || src.to_owned())?
+    } else {
+        let key = format!("conv1d_{transpose}_{dense}_{:?}", x.dtype);
+        shaders::kernel(dev, &key, 3, push.len() as u32, || {
+            if dense {
+                dense_source(x.dtype)
+            } else {
+                source(x.dtype, transpose)
+            }
+        })?
+    };
     let y = dev.alloc_kernel_output(n, x.dtype)?;
-    let lanes = 4 / x.dtype.size_in_bytes();
-    let tile = if dense { 64 * 16 } else { 128 * lanes };
-    let groups = n
-        .div_ceil(tile)
-        .min(dev.limits().max_workgroup_count[0] as usize);
-    let flops = (2 * n as u64)
-        .saturating_mul(cin as u64)
-        .saturating_mul(taps as u64);
-    shaders::run_with_flops(dev, &k, &[x, w, &y], &push, [groups as u32, 1, 1], flops)?;
+    shaders::run_with_flops(dev, &k, &[x, w, &y], &push, grid, flops)?;
     Ok(Some(y))
 }

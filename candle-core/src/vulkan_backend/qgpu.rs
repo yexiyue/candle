@@ -36,13 +36,6 @@ fn mirrors_enabled_env() -> bool {
     *V.get_or_init(|| env_on("CANDLE_VULKAN_DENSE_MIRROR", true))
 }
 
-// Reducing the number of host waits can increase end-to-end audio time.
-// Keep this layout opt-in until a reliable device capability predicts a win.
-fn tall_gemm_enabled() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| env_on("CANDLE_VULKAN_TALL_GEMM", false))
-}
-
 fn act_enabled_env() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| env_on("CANDLE_VULKAN_ACT_MATMUL", true))
@@ -58,11 +51,6 @@ fn scratch_cap() -> usize {
     *V.get_or_init(|| env_mb("CANDLE_VULKAN_SCRATCH_MB", 128).max(8) << 20)
 }
 
-fn vram_reserve() -> u64 {
-    static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| (env_mb("CANDLE_VULKAN_VRAM_RESERVE_MB", 512) as u64) << 20)
-}
-
 pub(crate) fn enabled(dev: &VulkanDevice) -> bool {
     shaders::exec_mode() != shaders::ExecMode::Host
         && weights_enabled_env()
@@ -70,14 +58,8 @@ pub(crate) fn enabled(dev: &VulkanDevice) -> bool {
         && dev.ctx().native_ok.load(Ordering::Relaxed)
 }
 
-fn pretend_integrated() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| env_on("CANDLE_VULKAN_PRETEND_INTEGRATED", false))
-}
-
-pub(crate) fn unified(ctx: &VulkanContext) -> bool {
-    ctx.default_native || pretend_integrated()
-}
+use super::memory::{candidates, heap_budgets, heap_fits, working_heaps, Use};
+pub(super) use super::memory::{discrete_buffers, unified};
 
 #[derive(Default)]
 pub(crate) struct GpuState {
@@ -87,7 +69,6 @@ pub(crate) struct GpuState {
     // Placement hint only. Quantized speech models interleave CPU attention
     // fallbacks with GPU projections; uncached mapped VRAM is costly there.
     pub(super) quant_weights: AtomicUsize,
-    pub(super) raw_epoch: AtomicUsize,
     scratch: Mutex<Option<RawBuf>>,
     retired: Mutex<Vec<RawBuf>>,
 }
@@ -114,8 +95,6 @@ impl GpuState {
     }
 
     fn free_raw(&self, device: &ash::Device, r: RawBuf) {
-        // Invalidate recorded Q8 dispatches before a raw handle can be reused.
-        self.raw_epoch.fetch_add(1, Ordering::AcqRel);
         unsafe {
             device.destroy_buffer(r.buffer, None);
             device.free_memory(r.memory, None);
@@ -142,112 +121,6 @@ impl GpuState {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Use {
-    Weights,
-    Scratch,
-}
-
-pub(crate) fn heap_budgets(
-    ctx: &VulkanContext,
-) -> Option<([u64; vk::MAX_MEMORY_HEAPS], [u64; vk::MAX_MEMORY_HEAPS])> {
-    if !ctx.memory_budget_ext {
-        return None;
-    }
-    let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
-    unsafe {
-        ctx.instance()
-            .get_physical_device_memory_properties2(ctx.physical, &mut props2)
-    };
-    let budget = b.heap_budget;
-    let usage = b.heap_usage;
-    if budget.iter().all(|&x| x == 0) {
-        return None;
-    }
-    Some((budget, usage))
-}
-
-fn is_discrete(ctx: &VulkanContext) -> bool {
-    ctx.device_type == vk::PhysicalDeviceType::DISCRETE_GPU && !pretend_integrated()
-}
-
-fn candidates(ctx: &VulkanContext, use_: Use, type_bits: u32) -> Vec<u32> {
-    let mp = &ctx.memory_properties;
-    let discrete = is_discrete(ctx);
-    let mut v: Vec<(u32, u64, u32)> = Vec::new();
-    for t in 0..mp.memory_type_count {
-        if type_bits & (1 << t) == 0 {
-            continue;
-        }
-        let f = mp.memory_types[t as usize].property_flags;
-        if f.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
-            || f.contains(vk::MemoryPropertyFlags::PROTECTED)
-        {
-            continue;
-        }
-        let dl = f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
-        let hv = f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-        if hv && !f.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
-            continue;
-        }
-        let heap = mp.memory_types[t as usize].heap_index as usize;
-        let hsize = mp.memory_heaps[heap].size;
-        let score = match (use_, discrete, dl, hv) {
-            (Use::Scratch, _, true, false) => 0,
-            (Use::Scratch, _, true, true) => 1,
-            (Use::Scratch, _, false, _) => continue,
-            (Use::Weights, true, true, false) => 0,
-            (Use::Weights, true, true, true) if hsize >= (1 << 30) => 1,
-            (Use::Weights, true, _, _) => continue,
-            (Use::Weights, false, true, true) => 0,
-            (Use::Weights, false, false, true) => 1,
-            (Use::Weights, false, true, false) => 2,
-            (Use::Weights, false, false, false) => continue,
-        };
-        v.push((score, hsize, t));
-    }
-    v.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-    v.into_iter().map(|(_, _, t)| t).collect()
-}
-
-fn heap_fits(
-    ctx: &VulkanContext,
-    heap: usize,
-    size: u64,
-    budgets: &Option<([u64; vk::MAX_MEMORY_HEAPS], [u64; vk::MAX_MEMORY_HEAPS])>,
-) -> bool {
-    let h = ctx.memory_properties.memory_heaps[heap];
-    let local = h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-    let reserve = if local {
-        vram_reserve().min(h.size / 4)
-    } else {
-        (1u64 << 30).min(h.size / 4)
-    };
-    match budgets {
-        Some((b, u)) => u[heap].saturating_add(size).saturating_add(reserve) <= b[heap],
-        None => {
-            let own = if local {
-                ctx.gpu.local_bytes.load(Ordering::Relaxed)
-            } else {
-                ctx.gpu.shared_bytes.load(Ordering::Relaxed)
-            } as u64;
-            own.saturating_add(size).saturating_add(reserve) <= h.size
-        }
-    }
-}
-
-pub(crate) fn working_heaps(ctx: &VulkanContext) -> Vec<usize> {
-    let mut heaps: Vec<usize> = Vec::new();
-    for t in candidates(ctx, Use::Weights, u32::MAX) {
-        let h = ctx.memory_properties.memory_types[t as usize].heap_index as usize;
-        if !heaps.contains(&h) {
-            heaps.push(h);
-        }
-    }
-    heaps
-}
-
 fn create_buffer(ctx: &VulkanContext, size: usize) -> Result<vk::Buffer> {
     unsafe {
         ctx.device.create_buffer(
@@ -270,7 +143,10 @@ fn alloc_raw(
     size: usize,
     use_: Use,
 ) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8, bool, usize)> {
-    let size = size.max(256).div_ceil(256) * 256;
+    let size = size
+        .max(256)
+        .checked_next_multiple_of(256)
+        .ok_or_else(|| Error::Msg("vulkan buffer size overflow".into()))?;
     let buffer = create_buffer(ctx, size)?;
     let req = unsafe { ctx.device.get_buffer_memory_requirements(buffer) };
     let budgets = heap_budgets(ctx);
@@ -291,11 +167,6 @@ fn alloc_raw(
                 continue;
             }
         };
-        if let Err(e) = unsafe { ctx.device.bind_buffer_memory(buffer, memory, 0) } {
-            unsafe { ctx.device.free_memory(memory, None) };
-            last_err = Some(e);
-            continue;
-        }
         let hv = mt
             .property_flags
             .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
@@ -314,10 +185,16 @@ fn alloc_raw(
         } else {
             std::ptr::null_mut()
         };
+        if let Err(e) = unsafe { ctx.device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe { ctx.device.free_memory(memory, None) };
+            last_err = Some(e);
+            continue;
+        }
         let local = ctx.memory_properties.memory_heaps[heap]
             .flags
             .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
         ctx.gpu.add(req.size as usize, local);
+        ctx.diagnostics.allocated(req.size as usize);
         return Ok((buffer, memory, mapped, local, req.size as usize));
     }
     unsafe { ctx.device.destroy_buffer(buffer, None) };
@@ -370,6 +247,7 @@ impl Drop for GpuBuf {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(buf);
         } else {
+            ctx.diagnostics.freed(buf.size);
             ctx.gpu.free_raw(&ctx.device, buf);
         }
     }
@@ -390,11 +268,17 @@ pub(crate) fn write(dev: &VulkanDevice, dst: &GpuBuf, offset: usize, data: &[u8]
     if data.is_empty() {
         return Ok(());
     }
-    if offset + data.len() > dst.size {
+    if !std::ptr::eq(dev.ctx(), dst.dev.ctx())
+        || offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > dst.size)
+    {
         crate::bail!("vulkan gpu write out of bounds")
     }
     if !dst.mapped.is_null() {
+        shaders::flush_for(dev, Some(dst.buffer))?;
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst.mapped.add(offset), data.len()) };
+        dev.ctx().diagnostics.upload(data.len());
         return Ok(());
     }
     let chunk = STAGING_CHUNK.min(data.len());
@@ -413,6 +297,7 @@ pub(crate) fn write(dev: &VulkanDevice, dst: &GpuBuf, offset: usize, data: &[u8]
                 size: n as u64,
             }],
         )?;
+        dev.ctx().diagnostics.upload(n);
         done += n;
     }
     Ok(())
@@ -422,20 +307,23 @@ pub(crate) fn read(dev: &VulkanDevice, src: &GpuBuf, offset: usize, out: &mut [u
     if out.is_empty() {
         return Ok(());
     }
-    if offset + out.len() > src.size {
+    if !std::ptr::eq(dev.ctx(), src.dev.ctx())
+        || offset
+            .checked_add(out.len())
+            .is_none_or(|end| end > src.size)
+    {
         crate::bail!("vulkan gpu read out of bounds")
     }
     if !src.mapped.is_null() {
-        if dev.ctx().has_pending_gpu_work.load(Ordering::Acquire) {
-            shaders::flush(dev)?;
-        }
+        shaders::flush_for(dev, Some(src.buffer))?;
         unsafe {
             std::ptr::copy_nonoverlapping(src.mapped.add(offset), out.as_mut_ptr(), out.len())
         };
+        dev.ctx().diagnostics.readback(out.len());
         return Ok(());
     }
     let chunk = STAGING_CHUNK.min(out.len());
-    let staging = dev.alloc_buffer(chunk, DType::U8)?;
+    let staging = dev.alloc_readback(chunk, DType::U8)?;
     let mut done = 0;
     while done < out.len() {
         let n = chunk.min(out.len() - done);
@@ -450,6 +338,7 @@ pub(crate) fn read(dev: &VulkanDevice, src: &GpuBuf, offset: usize, out: &mut [u
             }],
         )?;
         out[done..done + n].copy_from_slice(&staging.as_bytes()?[..n]);
+        dev.ctx().diagnostics.readback(n);
         done += n;
     }
     Ok(())
@@ -484,6 +373,7 @@ fn clear_scratch(dev: &VulkanDevice, slot: &mut Option<RawBuf>) -> Result<()> {
     if slot.is_some() {
         shaders::flush(dev)?;
         if let Some(buf) = slot.take() {
+            dev.ctx().diagnostics.freed(buf.size);
             dev.ctx().gpu.free_raw(dev.device(), buf);
         }
     }
@@ -2234,7 +2124,6 @@ impl GpuQuant {
         } else {
             None
         };
-        let replay = shuffle.is_some() && ctx.replay_q8;
         let kern_gemv = if shuffle.is_some() {
             shuffle
         } else if gemv {
@@ -2286,8 +2175,7 @@ impl GpuQuant {
         };
         // If VRAM scratch allocation fails under high weight pressure, fall back to binding
         // host-visible X directly on GPU rather than downloading weights to CPU (P3b-F02).
-        let work = if !replay
-            && gemv
+        let work = if gemv
             && self.fmt == QuantFmt::Q8_0
             && xs.prefer_local
             && x_off.is_multiple_of(4)
@@ -2299,10 +2187,6 @@ impl GpuQuant {
                 scratch: None,
                 output_offset: None,
             }
-        } else if replay {
-            // Stable input and output bindings across tokens. The surrounding
-            // transfers stay in the primary buffer and carry the current data.
-            MatmulBand::new(&dev, band * row_bytes, (band * n * 4).max(128 << 10))
         } else {
             MatmulBand::new(&dev, band * row_bytes, band * n * 4)
         };
@@ -3119,21 +3003,25 @@ fn mirror_after() -> u32 {
 
 /// VRAM copy of a weight. `force` mirrors on first use (fixed [`shaders::ExecMode::Gpu`]),
 /// otherwise only from the `CANDLE_VULKAN_MIRROR_AFTER`-th use.
-pub(crate) fn mirror_of(rhs: &VulkanStorage, force: bool) -> Option<Arc<GpuBuf>> {
-    let mut slot = rhs.mirror.lock().ok()?;
+pub(crate) fn mirror_of(rhs: &VulkanStorage, force: bool) -> Result<Option<Arc<GpuBuf>>> {
+    let mut slot = rhs
+        .mirror
+        .lock()
+        .map_err(|_| Error::Msg("vulkan: poisoned mirror lock".into()))?;
     if let Some(m) = slot.as_ref() {
-        return Some(m.clone());
+        return Ok(Some(m.clone()));
     }
     let uses = rhs.rhs_uses.fetch_add(1, Ordering::Relaxed) + 1;
     if !force && uses < mirror_after() {
-        return None;
+        return Ok(None);
     }
     let size = rhs.capacity_bytes.max(4).next_multiple_of(4);
     let buf = match GpuBuf::new(&rhs.device, size, Use::Weights) {
         Ok(b) => b,
         Err(_) => {
+            rhs.device.ctx().check_batch_error()?;
             rhs.rhs_uses.store(0, Ordering::Relaxed);
-            return None;
+            return Ok(None);
         }
     };
     // An aligned tensor is already a valid transfer source. Record its mirror
@@ -3153,14 +3041,13 @@ pub(crate) fn mirror_of(rhs: &VulkanStorage, force: bool) -> Option<Arc<GpuBuf>>
                 dst_off: 0,
                 size: size as u64,
             }],
-        )
-        .ok()?;
+        )?;
     } else {
-        write(&rhs.device, &buf, 0, rhs.as_bytes().ok()?).ok()?;
+        write(&rhs.device, &buf, 0, rhs.as_bytes()?)?;
     }
     let buf = Arc::new(buf);
     *slot = Some(buf.clone());
-    Some(buf)
+    Ok(Some(buf))
 }
 
 /// Fixed GPU mode on host-shared memory: weight matmuls with at most this many rows
@@ -3255,12 +3142,6 @@ fn host_route_ok(
     ok
 }
 
-/// Discrete GPU with a separate device-local heap.
-/// Keep explicitly selected local memory and integrated devices on their existing paths.
-pub(super) fn discrete_buffers(ctx: &VulkanContext) -> bool {
-    ctx.separate_memory && is_discrete(ctx) && !unified(ctx)
-}
-
 /// Keep half-precision activations packed across projections. On discrete devices, bind the
 /// cached local weight when available. The original buffer remains a valid input
 /// if the memory budget precludes a mirror. Both have the same layout and offsets.
@@ -3269,7 +3150,7 @@ fn packed_bindings(dev: &VulkanDevice, buffers: [&VulkanStorage; 3]) -> Result<V
     let weight = buffers[1];
     if discrete_buffers(dev.ctx()) && weight.capacity_bytes >= 32 << 10 {
         // The weight retains the mirror until mutation or drop.
-        if let Some(local) = mirror_of(weight, true) {
+        if let Some(local) = mirror_of(weight, true)? {
             if local.size as u64 >= binds[1].range {
                 binds[1].buffer = local.buffer;
             }
@@ -3324,7 +3205,8 @@ fn cooperative_product(
     let Ok(kernel) = shaders::cooperative_kernel(dev) else {
         return Ok(None);
     };
-    let out = dev.alloc_projection(m * n)?;
+    let mut out = dev.alloc_projection(m * n)?;
+    super::tuning::prepare_output(&mut out)?;
     let mut binds = packed_bindings(dev, [lhs, rhs, &out])?;
     let Ok(slot) = scratch(dev, bytes) else {
         return Ok(None);
@@ -3364,14 +3246,7 @@ fn cooperative_product(
     Ok(Some(out))
 }
 
-fn tiled_source(row_major: bool) -> String {
-    let source = include_str!("tiled_gemm.comp");
-    if row_major {
-        source.replacen("#version 450", "#version 450\n#define ROW_MAJOR_RHS 1", 1)
-    } else {
-        source.to_owned()
-    }
-}
+use super::dispatch::{Projection, Variant};
 
 pub(crate) fn dense_matmul(
     lhs: &VulkanStorage,
@@ -3381,10 +3256,23 @@ pub(crate) fn dense_matmul(
     rhs_l: &Layout,
 ) -> Result<Option<VulkanStorage>> {
     let dev = &lhs.device;
-    if !enabled(dev) || !mirrors_enabled_env() {
+    if !std::ptr::eq(dev.ctx(), rhs.device.ctx()) {
+        crate::bail!("vulkan: projection operands on different devices")
+    }
+    if b == 0 || m == 0 || n == 0 || k == 0 || !enabled(dev) || !mirrors_enabled_env() {
         return Ok(None);
     }
     let Some((tag, decl, load)) = rhs_variant(rhs.dtype) else {
+        return Ok(None);
+    };
+    let Some(big_m) = b.checked_mul(m) else {
+        return Ok(None);
+    };
+    let Some(work) = big_m
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(k))
+        .and_then(|v| v.checked_mul(2))
+    else {
         return Ok(None);
     };
     // Fixed GPU mode: no size thresholds, no GEMV, mirror on first use, errors are returned
@@ -3394,45 +3282,31 @@ pub(crate) fn dense_matmul(
     let packed_discrete = !fixed
         && discrete_buffers(dev.ctx())
         && rhs.dtype == lhs.dtype
-        && (lhs.dtype == DType::F16 || (lhs.dtype == DType::BF16 && (1..=4).contains(&(b * m))));
+        && (lhs.dtype == DType::F16 || (lhs.dtype == DType::BF16 && (1..=4).contains(&big_m)));
     let short_half = matches!(lhs.dtype, DType::F16 | DType::BF16)
         && rhs.dtype == lhs.dtype
         && (packed_discrete || unified(dev.ctx()))
-        && (1..=32).contains(&(b * m))
+        && (1..=32).contains(&big_m)
         && rhs.capacity_bytes >= (128 << 10);
     // Reuse the mirror of medium linear weights rather than repeatedly
     // downloading both operands on small M, even after a decoder flush.
     let medium = discrete_buffers(dev.ctx())
         && lhs.dtype == DType::F32
         && rhs.dtype == DType::F32
-        && (5..=32).contains(&(b * m))
+        && (5..=32).contains(&big_m)
         && k >= 256
         && n >= 256
         && rhs.capacity_bytes >= 1 << 20
         && shaders::native_policy(dev, true);
-    // Tall audio projections can have tiny weights yet hundreds of MFLOPs.
-    // Bound a single tiled launch independently of vendor and mirror size.
-    let row_major = tall_gemm_enabled()
-        && lhs.dtype == DType::F16
-        && rhs.dtype == lhs.dtype
-        && (packed_discrete || unified(dev.ctx()))
-        && shaders::native_policy(dev, true)
-        && rhs_l.stride().ends_with(&[n, 1])
-        && (33..=8192).contains(&(b * m))
-        && (32..=1024).contains(&k)
-        && (32..=1024).contains(&n)
-        && n.is_multiple_of(32)
-        && k.is_multiple_of(32)
-        && (b * m).next_multiple_of(32) * n * k <= 1 << 27;
-    let worthwhile = fixed || medium || short_half || row_major
+    let worthwhile = fixed || medium || short_half
         || rhs.capacity_bytes >= MIRROR_MIN_BYTES
         // Local speech transformers also use short, wide FP16 K/V projections.
         // On shared memory they need no weight mirror or transfer over PCIe.
         || (rhs.capacity_bytes >= (256 << 10)
-            && b * m >= 32);
+            && big_m >= 32);
     if (lhs.dtype != rhs.dtype && !mixed_f32_p16)
         || !worthwhile
-        || (!fixed && !short_half && 2 * b * m * n * k < (1 << 22))
+        || (!fixed && !short_half && work < (1 << 22))
         || rhs_l.dims().len() < 2
         || lhs_l.dims().len() < 2
     {
@@ -3450,9 +3324,15 @@ pub(crate) fn dense_matmul(
     }
     let (sbk, sbn) = (rs[rr - 2], rs[rr - 1]);
     let w_off = rhs_l.start_offset();
-    let big_m = b * m;
-    let max_w = w_off + (k.max(1) - 1) * sbk + (n.max(1) - 1) * sbn + 1;
-    if !fits_u32(max_w) || !fits_u32(big_m * n) || !fits_u32(big_m * k) {
+    let max_w = w_off
+        .saturating_add((k - 1).saturating_mul(sbk))
+        .saturating_add((n - 1).saturating_mul(sbn))
+        .saturating_add(1);
+    if max_w > rhs.numel || shaders::span(lhs_l) > lhs.numel {
+        crate::bail!("vulkan: projection layout exceeds operand storage")
+    }
+    if !fits_u32(max_w) || !fits_u32(big_m.saturating_mul(n)) || !fits_u32(big_m.saturating_mul(k))
+    {
         return Ok(None);
     }
     let ctx = dev.ctx();
@@ -3524,7 +3404,22 @@ pub(crate) fn dense_matmul(
         && rhs.capacity_bytes as u64 <= dev.limits().max_storage_buffer_range
         && (big_m * n * 2) as u64 <= dev.limits().max_storage_buffer_range
     {
-        let shuffle = lhs.dtype == DType::BF16 && ctx.bf16_shuffle && k >= 512;
+        let variant = Projection {
+            m: big_m,
+            n,
+            k,
+            dtype: lhs.dtype,
+        }
+        .select(dev, false, false);
+        let wide = variant == Variant::WideVector;
+        // A supported subgroup can still change BF16 rounding. Keep shared
+        // memory on the portable tree until a measured plan passes validation.
+        let shuffle = variant == Variant::Shuffle
+            || (variant == Variant::Default
+                && !dev.host_shared_memory()
+                && lhs.dtype == DType::BF16
+                && ctx.bf16_shuffle
+                && k >= 512);
         let pipeline = if shuffle {
             shaders::bf16_kernel(dev).ok()
         } else {
@@ -3532,23 +3427,36 @@ pub(crate) fn dense_matmul(
         };
         let pipeline = match pipeline {
             Some(p) => p,
-            None => shaders::kernel(dev, &format!("packed_gemv_{:?}", lhs.dtype), 3, 16, || {
-                shaders::packed_source(include_str!("packed_gemv.comp").to_owned(), lhs.dtype)
-            })?,
+            None => shaders::kernel(
+                dev,
+                &format!("packed_gemv_{:?}_{wide}", lhs.dtype),
+                3,
+                16,
+                || {
+                    let mut src = include_str!("packed_gemv.comp").to_owned();
+                    if wide {
+                        src = src
+                            .replace("local_size_x=32", "local_size_x=64")
+                            .replace("sums[32]", "sums[64]");
+                    }
+                    shaders::packed_source(src, lhs.dtype)
+                },
+            )?,
         };
-        let out = dev.allocate(
+        let mut out = dev.allocate(
             big_m * n,
             lhs.dtype,
             true,
             shuffle && dev.prefer_resident(big_m * n),
         )?;
+        super::tuning::prepare_output(&mut out)?;
         let args = push(&[n / 2, k / 4, lhs_l.start_offset() / 4, w_off / 4]);
         packed_product(
             dev,
             &pipeline,
             [lhs, rhs, &out],
             &args,
-            [(n / 8) as u32, big_m as u32, 1],
+            [(n / if wide { 16 } else { 8 }) as u32, big_m as u32, 1],
             (2 * big_m * n * k) as u64,
         )?;
         return Ok(Some(out));
@@ -3572,7 +3480,7 @@ pub(crate) fn dense_matmul(
         && rhs.dtype == DType::F16
         // Longer batched projections also fit the packed path. Bound padded
         // work per dispatch so large layers retain the banded implementation.
-        && ((5..=512).contains(&big_m) || (row_major && tiled))
+        && (5..=512).contains(&big_m)
         && (big_m <= 256 || (tiled
             && big_m.next_multiple_of(32)
                 .saturating_mul(n.div_ceil(32))
@@ -3581,7 +3489,7 @@ pub(crate) fn dense_matmul(
         && n > 0
         && k > 0
         && (tiled || short)
-        && ((sbk, sbn) == (1, k) || (row_major && tiled))
+        && (sbk, sbn) == (1, k)
         && w_off.is_multiple_of(4)
         && lhs_l.is_contiguous()
         && lhs_l.start_offset().is_multiple_of(4)
@@ -3592,21 +3500,26 @@ pub(crate) fn dense_matmul(
         && rhs.capacity_bytes as u64 <= dev.limits().max_storage_buffer_range
         && (big_m * n * 2) as u64 <= dev.limits().max_storage_buffer_range
     {
-        if packed_discrete && !row_major {
+        let route = Projection {
+            m: big_m,
+            n,
+            k,
+            dtype: lhs.dtype,
+        }
+        .select(dev, tiled, short);
+        if route == Variant::Default && packed_discrete {
             if let Some(out) =
                 cooperative_product(lhs, rhs, lhs_l.start_offset(), w_off, (big_m, n, k))?
             {
                 return Ok(Some(out));
             }
         }
-        if tiled {
-            let name = if row_major {
-                "tiled_gemm_nn_f16"
-            } else {
-                "tiled_gemm_f16"
-            };
-            let pipeline = shaders::kernel(dev, name, 3, 20, || tiled_source(row_major))?;
-            let out = dev.alloc_kernel_output(big_m * n, DType::F16)?;
+        if tiled && !matches!(route, Variant::Short | Variant::SerialK) {
+            let pipeline = shaders::kernel(dev, "tiled_gemm_f16", 3, 20, || {
+                include_str!("tiled_gemm.comp").to_owned()
+            })?;
+            let mut out = dev.alloc_kernel_output(big_m * n, DType::F16)?;
+            super::tuning::prepare_output(&mut out)?;
             let args = push(&[big_m, n, k, lhs_l.start_offset(), w_off]);
             packed_product(
                 dev,
@@ -3618,7 +3531,7 @@ pub(crate) fn dense_matmul(
             )?;
             return Ok(Some(out));
         }
-        if !packed_discrete {
+        if !packed_discrete && route == Variant::Default {
             if let Some(out) = shaders::project(
                 (lhs, lhs_l.start_offset()),
                 (rhs, w_off),
@@ -3634,13 +3547,14 @@ pub(crate) fn dense_matmul(
         // Short, narrow projections can leave most compute units idle. Partition
         // K across workgroups and reduce in the same batch, without a host fence.
         // Bound F32 scratch to 32 * 16384 elements per projection.
-        let parts = if k >= 512 && n < 4096 && big_m <= 32 {
+        let parts = if route != Variant::SerialK && k >= 512 && n < 4096 && big_m <= 32 {
             (16384 / n).clamp(1, 16)
         } else {
             1
         };
         let count = big_m * n;
-        let out = dev.alloc_kernel_output(count, DType::F16)?;
+        let mut out = dev.alloc_kernel_output(count, DType::F16)?;
+        super::tuning::prepare_output(&mut out)?;
         let args = push(&[big_m, n, k, lhs_l.start_offset(), w_off]);
         let groups = [(n / 64) as u32, parts as u32, big_m.div_ceil(32) as u32];
         let flops = (2 * big_m * n * k) as u64;
@@ -3703,7 +3617,7 @@ pub(crate) fn dense_matmul(
     let mirror = if unified(ctx) {
         None
     } else {
-        match mirror_of(rhs, force_mirror) {
+        match mirror_of(rhs, force_mirror)? {
             Some(mb) => Some(mb),
             None if fixed => {
                 return Err(Error::Msg(
@@ -4041,8 +3955,7 @@ mod tests {
 
     #[test]
     fn kquant_shaders_validate() {
-        validate(&super::tiled_source(true));
-        validate(&super::tiled_source(false));
+        validate(include_str!("tiled_gemm.comp"));
         for fmt in [
             QuantFmt::Q8_0,
             QuantFmt::Q4_0,

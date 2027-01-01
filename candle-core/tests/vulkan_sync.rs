@@ -156,13 +156,13 @@ fn invalid_copies_fail_before_recording() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires asynchronous NVIDIA Vulkan device"]
+#[ignore = "requires an asynchronous discrete Vulkan device"]
 fn gpu_produced_projection_weights_do_not_force_a_host_wait() -> Result<()> {
     use candle_core::{DType, Tensor};
     let _guard = MODE.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::new_vulkan(0)?;
     let vk = dev.as_vulkan_device()?;
-    if vk.host_shared_memory() || !vk.name().starts_with("NVIDIA") {
+    if vk.host_shared_memory() || vk.capabilities().max_invocations < 256 {
         return Ok(());
     }
     shaders::set_native_override(Some(true));
@@ -190,5 +190,50 @@ fn gpu_produced_projection_weights_do_not_force_a_host_wait() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires asynchronous Vulkan device"]
+fn diagnostics_do_not_flush_pending_copies_or_count_host_work_as_gpu_work() -> Result<()> {
+    use candle_core::Layout;
+    let _guard = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::new_vulkan(0)?;
+    let vk = dev.as_vulkan_device()?;
+    shaders::set_native_override(Some(true));
+    shaders::set_native_thresholds(Some(0), Some(0));
+    let src = vk.storage_from_slice(&[2f32, 3., 4., 5.])?;
+    let mut dst = vk.storage_from_slice(&[0f32; 4])?;
+    dev.synchronize()?;
+    let before = vk.diagnostics();
+    src.copy2d(&mut dst, 1, 2, 4, 4, 1, 0)?;
+    let pending = vk.diagnostics();
+    assert_eq!(pending, vk.diagnostics());
+    assert_eq!(pending.logical_copy_bytes - before.logical_copy_bytes, 8);
+    assert_eq!(pending.device_copy_bytes, before.device_copy_bytes);
+    assert_eq!(pending.submissions, before.submissions);
+    assert_eq!(pending.fence_waits, before.fence_waits);
+    assert_eq!(pending.host_waits, before.host_waits);
+    assert_eq!(dst.to_cpu_storage()?.as_slice::<f32>()?, &[3., 4., 0., 0.]);
+    let done = vk.diagnostics();
+    assert_eq!(done.device_copy_bytes - before.device_copy_bytes, 8);
+    assert_eq!(done.submissions - before.submissions, 1);
+    assert_eq!(done.fence_waits - before.fence_waits, 1);
+    assert_eq!(done.host_waits - before.host_waits, 1);
+    let squared = src.powf(&Layout::contiguous(4), 2.)?;
+    let host = vk.diagnostics();
+    assert_eq!(host.host_fallbacks - done.host_fallbacks, 1);
+    let reason = candle_core::vulkan_backend::FallbackReason::Unsupported;
+    assert_eq!(host.fallback_count(reason) - done.fallback_count(reason), 1);
+    assert_eq!(host.native_dispatches, done.native_dispatches);
+    assert_eq!(host.submissions, done.submissions);
+    assert_eq!(host.readback_bytes - done.readback_bytes, 16);
+    assert_eq!(host.upload_bytes - done.upload_bytes, 16);
+    assert_eq!(
+        squared.to_cpu_storage()?.as_slice::<f32>()?,
+        &[4., 9., 16., 25.]
+    );
+    shaders::set_native_override(None);
+    shaders::set_native_thresholds(None, None);
     Ok(())
 }
