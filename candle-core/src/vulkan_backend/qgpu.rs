@@ -3412,7 +3412,7 @@ pub(crate) fn dense_matmul(
         && shaders::native_policy(dev, true);
     // Tall audio projections can have tiny weights yet hundreds of MFLOPs.
     // Bound a single tiled launch independently of vendor and mirror size.
-    let tall = tall_gemm_enabled()
+    let row_major = tall_gemm_enabled()
         && lhs.dtype == DType::F16
         && rhs.dtype == lhs.dtype
         && (packed_discrete || unified(dev.ctx()))
@@ -3424,7 +3424,7 @@ pub(crate) fn dense_matmul(
         && n.is_multiple_of(32)
         && k.is_multiple_of(32)
         && (b * m).next_multiple_of(32) * n * k <= 1 << 27;
-    let worthwhile = fixed || medium || short_half || tall
+    let worthwhile = fixed || medium || short_half || row_major
         || rhs.capacity_bytes >= MIRROR_MIN_BYTES
         // Local speech transformers also use short, wide FP16 K/V projections.
         // On shared memory they need no weight mirror or transfer over PCIe.
@@ -3553,7 +3553,6 @@ pub(crate) fn dense_matmul(
         )?;
         return Ok(Some(out));
     }
-    let row_major = tall;
     // The 32x32 packed tile also handles partial N.
     let tiled = big_m > 32
         && n.is_multiple_of(4)
@@ -3573,7 +3572,7 @@ pub(crate) fn dense_matmul(
         && rhs.dtype == DType::F16
         // Longer batched projections also fit the packed path. Bound padded
         // work per dispatch so large layers retain the banded implementation.
-        && ((5..=512).contains(&big_m) || (tall && tiled))
+        && ((5..=512).contains(&big_m) || (row_major && tiled))
         && (big_m <= 256 || (tiled
             && big_m.next_multiple_of(32)
                 .saturating_mul(n.div_ceil(32))

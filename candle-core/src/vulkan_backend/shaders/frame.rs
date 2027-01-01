@@ -45,7 +45,10 @@ pub unsafe fn capture_frame<T, E: From<Error>>(
             return Ok((forward()?, None));
         }
         exec.capture = Some(id);
-        begin_batch_locked(dev, &mut exec)?;
+        if let Err(err) = begin_batch_locked(dev, &mut exec) {
+            exec.capture = None;
+            return Err(err.into());
+        }
     }
     let result = forward();
     let mut exec = lock()?;
@@ -65,7 +68,7 @@ pub unsafe fn capture_frame<T, E: From<Error>>(
         };
     let mut state = std::mem::replace(&mut *exec, replacement);
     state.replay_frame = true;
-    begin_batch_locked(dev, &mut exec)?;
+    // run_ops starts the next batch lazily. Leave the replacement idle.
     Ok((
         result?,
         Some(Frame {
@@ -86,7 +89,7 @@ impl Frame {
         let dev = &self.dev;
         let ctx = dev.ctx();
         flush(dev)?;
-        let mut queue = ctx
+        let queue = ctx
             .exec
             .lock()
             .map_err(|_| Error::Msg("vulkan: exec poisoned".into()))?;
@@ -97,7 +100,6 @@ impl Frame {
         self.state.active_epoch = ctx.batch_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         ctx.has_pending_gpu_work.store(true, Ordering::Release);
         let completed = flush_locked(dev, &mut self.state)?;
-        begin_batch_locked(dev, &mut queue)?;
         drop(queue);
         ctx.recycle_buffers(completed);
         Ok(true)
@@ -122,17 +124,37 @@ fn frame_keeps_temporaries_and_rejects_invalid_epoch() -> Result<()> {
     let (_, frame) = unsafe {
         capture_frame(&dev, || -> Result<()> {
             let tmp = dev.alloc_buffer(1, DType::U32)?;
-            run_ops(&dev,&[copy(input.buffer,tmp.buffer),Op::Barrier,copy(tmp.buffer,output.buffer),Op::Barrier,Op::Dispatch{
-            kernel:kernel(&dev,"frame_test",1,0,||"#version 450\nlayout(local_size_x=1) in; layout(set=0,binding=0) buffer Y{uint y[];}; void main(){y[0]+=1u;}".into())?.as_ref(),
-            binds:vec![Bind{buffer:output.buffer,offset:0,range:4}],push:vec![].into(),groups:[1,1,1]
-        }])
+            let increment = kernel(&dev, "frame_test", 1, 0, || {
+                "#version 450\nlayout(local_size_x=1) in; layout(set=0,binding=0) buffer Y{uint y[];}; void main(){y[0]+=1u;}".into()
+            })?;
+            run_ops(
+                &dev,
+                &[
+                    copy(input.buffer, tmp.buffer),
+                    Op::Barrier,
+                    copy(tmp.buffer, output.buffer),
+                    Op::Barrier,
+                    Op::Dispatch {
+                        kernel: increment.as_ref(),
+                        binds: vec![Bind {
+                            buffer: output.buffer,
+                            offset: 0,
+                            range: 4,
+                        }],
+                        push: vec![].into(),
+                        groups: [1, 1, 1],
+                    },
+                ],
+            )
         })?
     };
     let mut frame = frame.expect("capture");
     assert!(!frame.buffers.is_empty());
+    assert!(!dev.ctx().has_pending_gpu_work.load(Ordering::Acquire));
     assert_eq!(output.as_bytes()?, 43u32.to_ne_bytes());
     input.as_bytes_mut()?.copy_from_slice(&9u32.to_ne_bytes());
     assert!(unsafe { frame.replay()? });
+    assert!(!dev.ctx().has_pending_gpu_work.load(Ordering::Acquire));
     assert_eq!(output.as_bytes()?, 10u32.to_ne_bytes());
     dev.ctx().gpu.raw_epoch.fetch_add(1, Ordering::AcqRel);
     assert!(!unsafe { frame.replay()? });
