@@ -172,6 +172,7 @@ struct SlabChunk {
 
 impl VulkanContext {
     unsafe fn release(&self, b: PooledBuffer) {
+        self.gpu.raw_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(slot) = b.slot {
             unsafe { self.device.destroy_buffer(b.buffer, None) };
             self.release_slot(b.bucket, b.memory, slot);

@@ -274,3 +274,11 @@ Windows 11 28000、驱动 621.47。只在协作矩阵检测通过的 NVIDIA 路�
 - 使用 `cargo test -p candle-core --features vulkan --test vulkan_tts -- --ignored --test-threads=1`，分进程测试默认、重放和禁用协作矩阵的模式。q8_repeated_dispatch_reads_current_input_and_weights 覆盖跨批次更换输入和重建权重。使用相同可执行文件时，改变环境变量后必须重启进程。
 
 主命令缓冲复用已完成批次的描述符集。仅按绑定数复用，因为 Kernel::new 统一创建连续的计算阶段存储缓冲绑定。每批同一集合只写一次，栅栏完成并重置主命令缓冲后才复用。描述符池为两批预留空间，若不能再容纳完整一批则在批次开始前重置。连续更新约束见 [Vulkan VkWriteDescriptorSet](https://docs.vulkan.org/refpages/latest/refpages/source/VkWriteDescriptorSet.html#descriptorsets-updates-consecutive)。未启用重放时，已在本地显存且满足向量对齐的 Q8_0 GEMV 输入可直接绑定。
+
+### 完整提交批次重放实验（2027-01-01）
+
+默认关闭。进程启动前设 `CANDLE_VULKAN_GRAPH=1`，再设 `CANDLE_VULKAN_REPLAY_TRACE=1` 可在上下文析构时查看命中数与批次数。单独测试该开关，避免与 Q8 单算子重放混用。范围为上一次从录制开始到栅栏提交的完整批次，不跨 CPU 回读、取消检查或自回归循环。
+
+保持原来的提交预算、挂起缓冲跟踪和栅栏等待。逐条比较管线、缓冲句柄、偏移与范围、推送常量、工作组、拷贝和屏障。仅完全相同且底层分配未销毁时复用主命令缓冲及原描述符。未命中则重置并重新录制。池内复用可读取新数据，真正释放时递增代次，防止复用无效的同值句柄。每次仍需执行 Rust 前向逻辑，临时分配或 KV 位置变化容易使整批失配。
+
+运行 `cargo test -p candle-core --features vulkan --lib repeat_with_new_data -- --ignored` 检查新输入、常量变化和代次失效。RTX 5070 上启用实验后，vulkan_indexing、vulkan_sync 和 vulkan_tts 的 24 项设备测试通过。

@@ -515,6 +515,7 @@ fn workgroup_barriers(module: &mut naga::Module) {
 // ---------------------------------------------------------------------------
 
 /// A compiled compute pipeline, cached per device.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Kernel {
     q8: bool,
     module: vk::ShaderModule,
@@ -703,6 +704,7 @@ pub(crate) fn kernel(
 /// `run_ops_sync`, or when the batch reaches `MAX_SETS` dispatches.
 pub(crate) struct ExecState {
     replay: replay::Cache,
+    graph: Option<graph::Trace>,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     desc_pool: vk::DescriptorPool,
@@ -789,6 +791,7 @@ impl ExecState {
             recorded_flops: 0,
             active_epoch: 0,
             replay: Default::default(),
+            graph: graph::Trace::enabled(),
             pending_buffers: Default::default(),
         })
     }
@@ -803,6 +806,7 @@ impl ExecState {
     }
 }
 
+mod graph;
 mod replay;
 
 fn emit_gpu_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
@@ -829,10 +833,8 @@ fn emit_gpu_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
     }
 }
 
-fn begin_batch_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<()> {
+fn prepare(dev: &VulkanDevice, exec: &mut ExecState, reusable: bool) -> Result<()> {
     let d = dev.device();
-    let ctx = dev.ctx();
-    ctx.check_batch_error()?;
     unsafe {
         d.reset_command_buffer(exec.cmd, vk::CommandBufferResetFlags::empty())
             .map_err(|e| vk_err(dev, "reset_command_buffer", e))?;
@@ -850,10 +852,21 @@ fn begin_batch_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<()> {
         exec.replay.refresh(dev, exec.pool);
         d.begin_command_buffer(
             exec.cmd,
-            &vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            &vk::CommandBufferBeginInfo::default().flags(if reusable {
+                vk::CommandBufferUsageFlags::empty()
+            } else {
+                vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+            }),
         )
         .map_err(|e| vk_err(dev, "begin_command_buffer", e))?;
+    }
+    Ok(())
+}
+fn begin_batch_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<()> {
+    let ctx = dev.ctx();
+    ctx.check_batch_error()?;
+    if exec.graph.is_none() {
+        prepare(dev, exec, false)?;
     }
     let epoch = ctx.batch_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     exec.recording = true;
@@ -885,20 +898,35 @@ fn flush_locked(dev: &VulkanDevice, exec: &mut ExecState) -> Result<Vec<super::P
     exec.recorded_flops = 0;
 
     let res: Result<()> = (|| unsafe {
-        let host = [vk::MemoryBarrier::default()
-            .src_access_mask(all_writes)
-            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE)];
-        d.cmd_pipeline_barrier(
-            cmd,
-            all_stages,
-            vk::PipelineStageFlags::HOST,
-            vk::DependencyFlags::empty(),
-            &host,
-            &[],
-            &[],
-        );
-        d.end_command_buffer(cmd)
-            .map_err(|e| vk_err(dev, "end_command_buffer", e))?;
+        let hit = if let Some(trace) = &mut exec.graph {
+            trace.finish(ctx.gpu.raw_epoch.load(Ordering::Acquire))
+        } else {
+            false
+        };
+        if !hit {
+            if exec.graph.is_some() {
+                prepare(dev, exec, true)?;
+                let steps = std::mem::take(&mut exec.graph.as_mut().unwrap().last);
+                for step in &steps {
+                    emit(dev, exec, &[step.op()])?;
+                }
+                exec.graph.as_mut().unwrap().last = steps;
+            }
+            let host = [vk::MemoryBarrier::default()
+                .src_access_mask(all_writes)
+                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                all_stages,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &host,
+                &[],
+                &[],
+            );
+            d.end_command_buffer(cmd)
+                .map_err(|e| vk_err(dev, "end_command_buffer", e))?;
+        }
         let cmds = [cmd];
         let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
         d.queue_submit(ctx.queue, &submit, exec.fence)
@@ -1070,6 +1098,122 @@ fn spin_us() -> u64 {
     })
 }
 
+fn emit(dev: &VulkanDevice, exec: &mut ExecState, ops: &[Op<'_>]) -> Result<()> {
+    let ctx = dev.ctx();
+    let d = dev.device();
+    let cmd = exec.cmd;
+    let command_pool = exec.pool;
+    unsafe {
+        for op in ops {
+            match op {
+                Op::Copy {
+                    src,
+                    src_off,
+                    dst,
+                    dst_off,
+                    size,
+                } => {
+                    if *size > 0 {
+                        d.cmd_copy_buffer(
+                            cmd,
+                            *src,
+                            *dst,
+                            &[vk::BufferCopy {
+                                src_offset: *src_off,
+                                dst_offset: *dst_off,
+                                size: *size,
+                            }],
+                        );
+                    }
+                }
+                Op::Barrier => emit_gpu_barrier(d, cmd),
+                Op::Dispatch {
+                    kernel,
+                    binds,
+                    push,
+                    groups,
+                } => {
+                    let allocate_set = |pool| -> Result<vk::DescriptorSet> {
+                        let set_layouts = [kernel.set_layout];
+                        let set = d
+                            .allocate_descriptor_sets(
+                                &vk::DescriptorSetAllocateInfo::default()
+                                    .descriptor_pool(pool)
+                                    .set_layouts(&set_layouts),
+                            )
+                            .map_err(|e| vk_err(dev, "allocate_descriptor_sets", e))?[0];
+
+                        Ok(set)
+                    };
+                    let dispatch = |cmd, set| -> Result<()> {
+                        // Consecutive binding updates are valid because all
+                        // bindings have identical type, stages and flags.
+                        if !binds.is_empty() {
+                            let write = vk::WriteDescriptorSet::default()
+                                .dst_set(set)
+                                .dst_binding(0)
+                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .buffer_info(binds);
+                            d.update_descriptor_sets(&[write], &[]);
+                        }
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
+                        d.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            kernel.layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        if !push.is_empty() {
+                            d.cmd_push_constants(
+                                cmd,
+                                kernel.layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                push,
+                            );
+                        }
+                        d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                        Ok(())
+                    };
+                    // Only Q8 dispatches with both activations in the same
+                    // raw scratch allocation have stable buffer bindings.
+                    if kernel.q8
+                        && ctx.replay_q8
+                        && exec.graph.is_none()
+                        && binds[0].buffer == binds[3].buffer
+                        && exec.replay.execute(
+                            dev,
+                            command_pool,
+                            cmd,
+                            binds,
+                            push,
+                            *groups,
+                            |cmd, pool| dispatch(cmd, allocate_set(pool)?),
+                        )?
+                    {
+                        continue;
+                    }
+                    let count = binds.len();
+                    let cursor = exec.cursors[count];
+                    let set = if let Some(set) = exec.sets[count].get(cursor) {
+                        *set
+                    } else {
+                        let set = allocate_set(exec.desc_pool)?;
+                        exec.sets[count].push(set);
+                        exec.allocated += 1;
+                        set
+                    };
+                    exec.cursors[count] += 1;
+                    dispatch(cmd, set)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn record_ops(dev: &VulkanDevice, ops: &[Op<'_>], force_flush: bool, est_flops: u64) -> Result<()> {
     let limits = dev.limits();
     let mut dispatches = 0u32;
@@ -1133,124 +1277,23 @@ fn record_ops(dev: &VulkanDevice, ops: &[Op<'_>], force_flush: bool, est_flops: 
         }
         if !exec.recording {
             begin_batch_locked(dev, &mut exec)?;
-        } else {
+        } else if exec.graph.is_none() {
             emit_gpu_barrier(d, exec.cmd);
         }
-        let cmd = exec.cmd;
-        let command_pool = exec.pool;
-        unsafe {
-            for op in ops {
-                match op {
-                    Op::Copy {
-                        src,
-                        src_off,
-                        dst,
-                        dst_off,
-                        size,
-                    } => {
-                        if *size > 0 {
-                            exec.pending_buffers.extend([*src, *dst]);
-                            d.cmd_copy_buffer(
-                                cmd,
-                                *src,
-                                *dst,
-                                &[vk::BufferCopy {
-                                    src_offset: *src_off,
-                                    dst_offset: *dst_off,
-                                    size: *size,
-                                }],
-                            );
-                        }
-                    }
-                    Op::Barrier => emit_gpu_barrier(d, cmd),
-                    Op::Dispatch {
-                        kernel,
-                        binds,
-                        push,
-                        groups,
-                    } => {
-                        exec.pending_buffers.extend(binds.iter().map(|b| b.buffer));
-                        exec.recorded_dispatches += 1;
-                        let allocate_set = |pool| -> Result<vk::DescriptorSet> {
-                            let set_layouts = [kernel.set_layout];
-                            let set = d
-                                .allocate_descriptor_sets(
-                                    &vk::DescriptorSetAllocateInfo::default()
-                                        .descriptor_pool(pool)
-                                        .set_layouts(&set_layouts),
-                                )
-                                .map_err(|e| vk_err(dev, "allocate_descriptor_sets", e))?[0];
-
-                            Ok(set)
-                        };
-                        let dispatch = |cmd, set| -> Result<()> {
-                            // Consecutive binding updates are valid because all
-                            // bindings have identical type, stages and flags.
-                            if !binds.is_empty() {
-                                let write = vk::WriteDescriptorSet::default()
-                                    .dst_set(set)
-                                    .dst_binding(0)
-                                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                    .buffer_info(binds);
-                                d.update_descriptor_sets(&[write], &[]);
-                            }
-                            d.cmd_bind_pipeline(
-                                cmd,
-                                vk::PipelineBindPoint::COMPUTE,
-                                kernel.pipeline,
-                            );
-                            d.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::COMPUTE,
-                                kernel.layout,
-                                0,
-                                &[set],
-                                &[],
-                            );
-                            if !push.is_empty() {
-                                d.cmd_push_constants(
-                                    cmd,
-                                    kernel.layout,
-                                    vk::ShaderStageFlags::COMPUTE,
-                                    0,
-                                    push,
-                                );
-                            }
-                            d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
-                            Ok(())
-                        };
-                        // Only Q8 dispatches with both activations in the same
-                        // raw scratch allocation have stable buffer bindings.
-                        if kernel.q8
-                            && ctx.replay_q8
-                            && binds[0].buffer == binds[3].buffer
-                            && exec.replay.execute(
-                                dev,
-                                command_pool,
-                                cmd,
-                                binds,
-                                push,
-                                *groups,
-                                |cmd, pool| dispatch(cmd, allocate_set(pool)?),
-                            )?
-                        {
-                            continue;
-                        }
-                        let count = binds.len();
-                        let cursor = exec.cursors[count];
-                        let set = if let Some(set) = exec.sets[count].get(cursor) {
-                            *set
-                        } else {
-                            let set = allocate_set(exec.desc_pool)?;
-                            exec.sets[count].push(set);
-                            exec.allocated += 1;
-                            set
-                        };
-                        exec.cursors[count] += 1;
-                        dispatch(cmd, set)?;
-                    }
+        for op in ops {
+            match op {
+                Op::Copy { src, dst, .. } => exec.pending_buffers.extend([*src, *dst]),
+                Op::Dispatch { binds, .. } => {
+                    exec.pending_buffers.extend(binds.iter().map(|b| b.buffer))
                 }
+                Op::Barrier => (),
             }
+        }
+        exec.recorded_dispatches += dispatches;
+        if let Some(trace) = &mut exec.graph {
+            trace.append(ops);
+        } else {
+            emit(dev, &mut exec, ops)?;
         }
         exec.recorded_flops = exec.recorded_flops.saturating_add(est_flops);
         NATIVE_EXEC.fetch_add(dispatches as usize, Ordering::Relaxed);
