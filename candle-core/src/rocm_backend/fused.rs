@@ -339,6 +339,27 @@ pub fn residual_norm(
     w: &Tensor,
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    residual_norm_impl(x, y, w, eps, false)
+}
+
+/// Fuse addition with the reduction tree and division used by standalone RMSNorm.
+/// Use this for inference paths previously evaluating RMSNorm on a rounded sum.
+pub fn residual_rms_norm(
+    x: &Tensor,
+    y: &Tensor,
+    w: &Tensor,
+    eps: f32,
+) -> Result<Option<(Tensor, Tensor)>> {
+    residual_norm_impl(x, y, w, eps, true)
+}
+
+fn residual_norm_impl(
+    x: &Tensor,
+    y: &Tensor,
+    w: &Tensor,
+    eps: f32,
+    match_rms: bool,
+) -> Result<Option<(Tensor, Tensor)>> {
     let width = x.dim(crate::D::Minus1)?;
     if !x.device().is_rocm()
         || x.elem_count() == 0
@@ -371,9 +392,14 @@ pub fn residual_norm(
         .ptr(norm.as_ptr())
         .usize(width)
         .f32(eps);
+    let (op, block) = if match_rms {
+        ("residual_rms_norm", RocmStorage::row_kernel_cfg(width))
+    } else {
+        ("residual_norm", 256)
+    };
     let fun = dev.get_func(
         Module::Fused,
-        &format!("residual_norm_{}", dtype_suffix(x.dtype()).unwrap()),
+        &format!("{op}_{}", dtype_suffix(x.dtype()).unwrap()),
     )?;
     dev.launch(
         fun,
@@ -382,8 +408,8 @@ pub fn residual_norm(
             1,
             1,
         ),
-        (256, 1, 1),
-        0,
+        (block, 1, 1),
+        block * 4,
         &mut args,
     )?;
     let wrap = |buf| {

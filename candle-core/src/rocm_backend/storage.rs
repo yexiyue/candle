@@ -432,7 +432,7 @@ impl RocmStorage {
         Ok(Some(Self::new(out, out_dtype, self.device.clone())))
     }
 
-    fn row_kernel_cfg(ncols: usize) -> u32 {
+    pub(super) fn row_kernel_cfg(ncols: usize) -> u32 {
         ncols.next_power_of_two().clamp(32, 1024) as u32
     }
 

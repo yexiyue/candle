@@ -170,29 +170,35 @@ INPUT_SUM(float,f32)
 INPUT_SUM(__half,f16)
 INPUT_SUM(hip_bfloat16,bf16)
 
-template<typename T>
+template<bool MatchRms, typename T>
 __device__ void residual_norm(const T* x,const T* y,const T* w,T* out,T* norm,size_t width,float eps){
-    __shared__ float totals[256];
+    extern __shared__ float totals[];
     const size_t base=blockIdx.x*width;
     const unsigned lane=threadIdx.x;
     float s=0.f;
-    for(size_t i=lane;i<width;i+=256){
+    for(size_t i=lane;i<width;i+=blockDim.x){
         const T a=T(float(x[base+i])+float(y[base+i]));
         out[base+i]=a;
         s+=float(a)*float(a);
     }
     totals[lane]=s;
     __syncthreads();
-    for(unsigned step=128;step;step/=2){
+    for(unsigned step=blockDim.x/2;step;step/=2){
         if(lane<step)totals[lane]+=totals[lane+step];
         __syncthreads();
     }
-    const float inv=1.f/sqrtf(totals[0]/float(width)+eps);
-    for(size_t i=lane;i<width;i+=256)norm[base+i]=T(float(out[base+i])*inv*float(w[i]));
+    const float rms=sqrtf(totals[0]/float(width)+eps);
+    for(size_t i=lane;i<width;i+=blockDim.x){
+        const float v=float(out[base+i]);
+        const float scaled=MatchRms ? v/rms : v*(1.f/rms);
+        norm[base+i]=T(scaled*float(w[i]));
+    }
 }
 #define RESIDUAL(T,tag) \
 KERNEL(residual_norm_##tag)(const T* x,const T* y,const T* w,T* out,T* norm,size_t width,float eps){ \
-    residual_norm(x,y,w,out,norm,width,eps); }
+    residual_norm<false>(x,y,w,out,norm,width,eps); } \
+KERNEL(residual_rms_norm_##tag)(const T* x,const T* y,const T* w,T* out,T* norm,size_t width,float eps){ \
+    residual_norm<true>(x,y,w,out,norm,width,eps); }
 RESIDUAL(float,f32)
 RESIDUAL(__half,f16)
 RESIDUAL(hip_bfloat16,bf16)
