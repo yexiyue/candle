@@ -203,9 +203,15 @@ fn graph_input_offsets_outputs_cleanup_and_failure() -> Result<()> {
         })
     };
     assert!(failed.is_err());
+    let cpu = input.to_device(&Device::Cpu)?;
+    // SAFETY: invalid mixed-device inputs must be rejected before capture.
+    let mixed =
+        unsafe { RocmReplay::<1>::record(&[&input, &cpu], |_| unreachable!("mixed devices")) };
+    assert!(mixed.is_err());
     let mut graph = unsafe { RocmReplay::record(&[&input], op)? };
     assert!(graph.launch(&[]).is_err());
     assert!(graph.launch(&[&input.narrow(0, 0, 1)?]).is_err());
+    assert!(graph.launch(&[&input.to_dtype(DType::F16)?]).is_err());
     let [a, b] = graph.launch(&[&input])?;
     let other = Tensor::new(&[6f32, -7.], &d)?;
     let [c, e] = graph.launch(&[&other])?;

@@ -19,22 +19,21 @@ impl<const N: usize> RocmReplay<N> {
         inputs: &[&Tensor],
         op: impl FnOnce(&[Tensor]) -> Result<[Tensor; N]>,
     ) -> Result<Self> {
-        let inputs = inputs
-            .iter()
-            .map(|x| x.force_contiguous())
-            .collect::<Result<Vec<_>>>()?;
-        let gpu = inputs
+        let first = inputs
             .first()
-            .ok_or_else(|| crate::Error::Msg("missing graph inputs".into()))?
-            .device()
-            .as_rocm_device()?;
+            .ok_or_else(|| crate::Error::Msg("missing graph inputs".into()))?;
+        let gpu = first.device().as_rocm_device()?;
         if inputs
             .iter()
-            .any(|x| x.rank() == 0 || !x.device().same_device(inputs[0].device()))
+            .any(|x| x.rank() == 0 || !x.device().same_device(first.device()))
         {
             crate::bail!("invalid HIP graph input device or rank")
         }
         gpu.set_current()?;
+        let inputs = inputs
+            .iter()
+            .map(|x| x.force_contiguous())
+            .collect::<Result<Vec<_>>>()?;
         let (graph, output) = unsafe {
             Graph::record::<_, hip_runtime::error::HipError>(
                 gpu.gemm_backend() == GemmBackend::RocBlas,
@@ -58,14 +57,16 @@ impl<const N: usize> RocmReplay<N> {
         if self.inputs.len() != inputs.len() {
             crate::bail!("HIP graph arity changed")
         }
-        self.inputs[0].device().as_rocm_device()?.set_current()?;
-        for (buf, x) in self.inputs.iter().zip(inputs) {
-            if buf.dims() != x.dims()
+        // Reject the whole request before modifying any persistent input.
+        if self.inputs.iter().zip(inputs).any(|(buf, x)| {
+            buf.dims() != x.dims()
                 || buf.dtype() != x.dtype()
                 || !buf.device().same_device(x.device())
-            {
-                crate::bail!("HIP graph input changed")
-            }
+        }) {
+            crate::bail!("HIP graph input changed")
+        }
+        self.inputs[0].device().as_rocm_device()?.set_current()?;
+        for (buf, x) in self.inputs.iter().zip(inputs) {
             buf.slice_set(&x.contiguous()?, 0, 0)?;
         }
         unsafe { self.graph.launch() }.w()?;
