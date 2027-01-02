@@ -319,19 +319,11 @@ pub fn sdpa(
     for x in &views {
         args.words(x.stride()[..3].iter().map(|&s| s as u64).collect());
     }
-    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let block = if m <= 32
-        && *SMALL.get_or_init(|| std::env::var("CANDLE_ROCM_WAVE_SDPA").as_deref() != Ok("0"))
-    {
-        32
-    } else {
-        256
-    };
     let func = gpu.get_func(
         Module::Fused,
         &format!("sdpa_{}", dtype_suffix(q.dtype()).unwrap()),
     )?;
-    gpu.launch(func, (blocks, 1, 1), (block, 1, 1), 0, &mut args)?;
+    gpu.launch(func, (blocks, 1, 1), (256, 1, 1), 0, &mut args)?;
     Ok(crate::tensor::from_storage(
         Storage::Rocm(RocmStorage::new(out, q.dtype(), gpu.clone())),
         (b, h, n, dv),

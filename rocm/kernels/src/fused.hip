@@ -133,25 +133,6 @@ __device__ void attention(const T* q,const T* k,const T* v,const float* mask,T* 
         for(size_t j=0;j<d;j++)s+=float(q[j])*float(k[lane*ks.token+j]);
         s=s*scale+(mask?mask[row*keys+lane]:0.f);
     }
-    // A logical 32-lane group keeps the original score and value accumulation
-    // order. Wider output rows assign multiple independent channels to a lane.
-    if(blockDim.x == 32) {
-        float peak=s;
-        for(int step=16;step;step/=2) peak=fmaxf(peak,__shfl_down(peak,step,32));
-        peak=__shfl(peak,0,32);
-        const float weight=peak==-INFINITY?0.f:expf(s-peak);
-        float total=weight;
-        for(int step=16;step;step/=2) total+=__shfl_down(total,step,32);
-        total=__shfl(total,0,32);
-        scores[lane]=weight;
-        __syncthreads();
-        for(size_t c=lane;c<dv;c+=32) {
-            float acc=0.f;
-            for(size_t j=0;j<keys;j++) acc+=scores[j]*float(v[j*vs.token+c]);
-            dst[row*dv+c]=T(total==0.f?0.f:acc/total);
-        }
-        return;
-    }
     tmp[lane]=s;
     __syncthreads();
     for(unsigned step=128;step;step/=2){
