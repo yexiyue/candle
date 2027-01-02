@@ -106,20 +106,51 @@ __shared__ float weights[128];
 
 #undef value
 
+// Row strides in elements. Head and batch prefixes may be views of a larger cache.
+struct AttentionLayout {
+    size_t batch, head, token;
+    __device__ size_t at(size_t batch_idx, size_t group) const {
+        return batch_idx * batch + group * head;
+    }
+};
 // One workgroup per query. No warp width assumptions. Each lane computes one
 // logit before the group normalizes the row and accumulates one output channel.
 template<class T>
 __device__ void attention(const T* q,const T* k,const T* v,const float* mask,T* dst,
                           size_t heads,size_t groups,size_t queries,size_t keys,
-                          size_t d,size_t dv,size_t causal,float scale) {
+                          size_t d,size_t dv,size_t causal,float scale, AttentionLayout qs, AttentionLayout ks, AttentionLayout vs) {
     __shared__ float scores[256], tmp[256];
     const size_t row=blockIdx.x, lane=threadIdx.x;
-    const size_t kv=(row/queries/ (heads/groups))*keys;
+    const size_t batch = row / queries / heads;
+    const size_t head = row / queries % heads;
+    const size_t group = head / (heads/groups);
+    q += qs.at(batch, head) + (row % queries)*qs.token;
+    k += ks.at(batch, group);
+    v += vs.at(batch, group);
     float s=-INFINITY;
     if(lane<keys && (!causal || lane<=keys-queries+row%queries)){
         s=0.f;
-        for(size_t j=0;j<d;j++)s+=float(q[row*d+j])*float(k[(kv+lane)*d+j]);
+        for(size_t j=0;j<d;j++)s+=float(q[j])*float(k[lane*ks.token+j]);
         s=s*scale+(mask?mask[row*keys+lane]:0.f);
+    }
+    // A logical 32-lane group keeps the original score and value accumulation
+    // order. Wider output rows assign multiple independent channels to a lane.
+    if(blockDim.x == 32) {
+        float peak=s;
+        for(int step=16;step;step/=2) peak=fmaxf(peak,__shfl_down(peak,step,32));
+        peak=__shfl(peak,0,32);
+        const float weight=peak==-INFINITY?0.f:expf(s-peak);
+        float total=weight;
+        for(int step=16;step;step/=2) total+=__shfl_down(total,step,32);
+        total=__shfl(total,0,32);
+        scores[lane]=weight;
+        __syncthreads();
+        for(size_t c=lane;c<dv;c+=32) {
+            float acc=0.f;
+            for(size_t j=0;j<keys;j++) acc+=scores[j]*float(v[j*vs.token+c]);
+            dst[row*dv+c]=T(total==0.f?0.f:acc/total);
+        }
+        return;
     }
     tmp[lane]=s;
     __syncthreads();
@@ -137,14 +168,14 @@ __device__ void attention(const T* q,const T* k,const T* v,const float* mask,T* 
     }
     if(lane<dv){
         float acc=0.f;
-        for(size_t j=0;j<keys;j++)acc+=scores[j]*float(v[(kv+j)*dv+lane]);
+        for(size_t j=0;j<keys;j++)acc+=scores[j]*float(v[j*vs.token+lane]);
         dst[row*dv+lane]=T(tmp[0]==0.f?0.f:acc/tmp[0]);
     }
 }
 #define SDPA(T,tag) \
 KERNEL(sdpa_##tag)(const T* q,const T* k,const T* v,const float* mask,T* dst, \
-    size_t h,size_t g,size_t nq,size_t nk,size_t d,size_t dv,size_t causal,float scale) { \
-    attention(q,k,v,mask,dst,h,g,nq,nk,d,dv,causal,scale); }
+    size_t h,size_t g,size_t nq,size_t nk,size_t d,size_t dv,size_t causal,float scale, AttentionLayout qs, AttentionLayout ks, AttentionLayout vs) { \
+    attention(q,k,v,mask,dst,h,g,nq,nk,d,dv,causal,scale,qs,ks,vs); }
 SDPA(float,f32)
 SDPA(__half,f16)
 SDPA(hip_bfloat16,bf16)

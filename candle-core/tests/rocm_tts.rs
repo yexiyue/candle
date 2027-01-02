@@ -267,3 +267,37 @@ fn q8_wave_and_separate_swiglu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires ROCm hardware"]
+fn strided_grouped_attention_matches_dense_prefix() -> Result<()> {
+    let d = device()?;
+    for keys in [1, 17, 32, 33, 127] {
+        let input = |h, n, width| {
+            let size = 2 * h * (n + 2) * width;
+            let values = (0..size)
+                .map(|i| ((i * 7 % 97) as f32 - 48.) / 64.)
+                .collect::<Vec<_>>();
+            Tensor::from_vec(values, (2, n + 2, h, width), &d)?
+                .transpose(1, 2)?
+                .narrow(2, 1, n)
+        };
+        let q = input(4, 1, 64)?;
+        let k = input(2, keys, 64)?;
+        let v = input(2, keys, 96)?;
+        let expected = fused::sdpa(
+            &q.force_contiguous()?,
+            &k.force_contiguous()?,
+            &v.force_contiguous()?,
+            None,
+            true,
+            0.125,
+        )?;
+        let actual = fused::sdpa(&q, &k, &v, None, true, 0.125)?;
+        assert_eq!(
+            expected.flatten_all()?.to_vec1::<f32>()?,
+            actual.flatten_all()?.to_vec1::<f32>()?
+        );
+    }
+    Ok(())
+}

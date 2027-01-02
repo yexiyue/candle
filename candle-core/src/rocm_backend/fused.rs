@@ -278,8 +278,17 @@ pub fn sdpa(
                 .contiguous()
         })
         .transpose()?;
-    let dense = [q.contiguous()?, k.contiguous()?, v.contiguous()?];
-    let inputs = dense.iter().chain(mask.iter()).collect::<Vec<_>>();
+    // Batch, head and token strides travel with the kernel arguments.
+    // Only a non-unit channel stride requires materialization.
+    let channels = |x: &Tensor| {
+        if x.stride()[3] == 1 {
+            Ok(x.clone())
+        } else {
+            x.contiguous()
+        }
+    };
+    let views = [channels(q)?, channels(k)?, channels(v)?];
+    let inputs = views.iter().chain(mask.iter()).collect::<Vec<_>>();
     let guards = inputs.iter().map(|x| x.storage()).collect::<Vec<_>>();
     let mut args = LaunchArgs::new();
     for (guard, x) in guards.iter().zip(&inputs) {
@@ -307,11 +316,22 @@ pub fn sdpa(
         .usize(dv)
         .usize(causal as usize)
         .f32(scale);
+    for x in &views {
+        args.words(x.stride()[..3].iter().map(|&s| s as u64).collect());
+    }
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let block = if m <= 32
+        && *SMALL.get_or_init(|| std::env::var("CANDLE_ROCM_WAVE_SDPA").as_deref() != Ok("0"))
+    {
+        32
+    } else {
+        256
+    };
     let func = gpu.get_func(
         Module::Fused,
         &format!("sdpa_{}", dtype_suffix(q.dtype()).unwrap()),
     )?;
-    gpu.launch(func, (blocks, 1, 1), (256, 1, 1), 0, &mut args)?;
+    gpu.launch(func, (blocks, 1, 1), (block, 1, 1), 0, &mut args)?;
     Ok(crate::tensor::from_storage(
         Storage::Rocm(RocmStorage::new(out, q.dtype(), gpu.clone())),
         (b, h, n, dv),
