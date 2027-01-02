@@ -99,6 +99,24 @@ impl hipDevicePropR0600Storage {
 }
 
 extern "C" {
+    pub fn hipStreamBeginCapture(stream: hipStream_t, mode: c_int) -> hipError_t;
+    pub fn hipStreamEndCapture(stream: hipStream_t, graph: *mut *mut c_void) -> hipError_t;
+    pub fn hipGraphInstantiate(
+        exec: *mut *mut c_void,
+        graph: *mut c_void,
+        node: *mut *mut c_void,
+        log: *mut c_char,
+        len: usize,
+    ) -> hipError_t;
+    pub fn hipGraphLaunch(exec: *mut c_void, stream: hipStream_t) -> hipError_t;
+    pub fn hipGraphDestroy(graph: *mut c_void) -> hipError_t;
+    pub fn hipGraphExecDestroy(exec: *mut c_void) -> hipError_t;
+    pub fn hipMemsetAsync(
+        dst: *mut c_void,
+        value: c_int,
+        size: usize,
+        stream: hipStream_t,
+    ) -> hipError_t;
     pub fn hipDeviceGetPCIBusId(id: *mut c_char, len: c_int, device: c_int) -> hipError_t;
     pub fn hipGetDeviceCount(count: *mut c_int) -> hipError_t;
     pub fn hipSetDevice(device_id: c_int) -> hipError_t;

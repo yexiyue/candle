@@ -163,6 +163,26 @@ impl Reuse {
     }
 }
 
+// Only scratch allocated inside this capture can be reused. Immutable host
+// uploads must keep their original contents across every replay.
+#[derive(Default)]
+struct CapturePool {
+    scratch: Reuse,
+    eligible: std::collections::HashSet<usize>,
+    workspaces: HashMap<&'static str, DeviceBuffer<u8>>,
+}
+thread_local! {
+    static CAPTURE_POOL: std::cell::RefCell<CapturePool> = Default::default();
+}
+pub(super) struct CaptureScope;
+impl Drop for CaptureScope {
+    fn drop(&mut self) {
+        // Drop while recording so Graph retains all device addresses, including
+        // private workspaces, on success, error and unwind.
+        drop(CAPTURE_POOL.with(std::cell::RefCell::take));
+    }
+}
+
 struct DeviceInner {
     ordinal: usize,
     hip: HipDevice,
@@ -401,6 +421,20 @@ impl RocmDevice {
             .workspaces
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if hip_runtime::graph::capturing() {
+            let ptr = CAPTURE_POOL.with(|pool| -> Result<_> {
+                let mut pool = pool.borrow_mut();
+                if pool
+                    .workspaces
+                    .get(name)
+                    .is_none_or(|b| b.byte_size() < bytes)
+                {
+                    pool.workspaces.insert(name, self.alloc_fresh(bytes)?);
+                }
+                Ok(pool.workspaces[name].as_mut_ptr())
+            })?;
+            return Ok(WorkspaceLease { _guard: map, ptr });
+        }
         let old_size = map.get(name).map(|b| b.byte_size()).unwrap_or(0);
         let ptr = if old_size < bytes {
             // Avoid step-by-step churn when split-KV / lm_head scratch grows modestly.
@@ -509,6 +543,15 @@ impl RocmDevice {
     }
 
     pub(super) fn recycle(&self, buf: &mut DeviceBuffer<u8>) {
+        if hip_runtime::graph::capturing() {
+            CAPTURE_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.eligible.remove(&(buf.as_ptr() as usize)) {
+                    pool.scratch.put(buf);
+                }
+            });
+            return;
+        }
         if let Some(pool) = &self.inner.reuse {
             if (1..=Reuse::MAX_SIZE).contains(&buf.byte_size()) {
                 pool.lock().unwrap_or_else(|e| e.into_inner()).put(buf);
@@ -536,6 +579,19 @@ impl RocmDevice {
     }
 
     pub(crate) fn alloc(&self, bytes: usize) -> Result<DeviceBuffer<u8>> {
+        if hip_runtime::graph::capturing() && (1..=Reuse::MAX_SIZE).contains(&bytes) {
+            let cached = CAPTURE_POOL.with(|p| p.borrow_mut().scratch.get(bytes));
+            let buf = match cached {
+                Some(b) => b,
+                None => self.alloc_fresh(bytes)?,
+            };
+            CAPTURE_POOL.with(|p| p.borrow_mut().eligible.insert(buf.as_ptr() as usize));
+            return Ok(buf);
+        }
+        self.alloc_fresh(bytes)
+    }
+
+    fn alloc_fresh(&self, bytes: usize) -> Result<DeviceBuffer<u8>> {
         self.set_current()?;
         if self.inner.stream_ordered {
             if let Some(pool) = &self.inner.reuse {
@@ -562,13 +618,16 @@ impl RocmDevice {
     }
 
     pub(crate) fn upload(&self, bytes: &[u8]) -> Result<DeviceBuffer<u8>> {
-        let mut buf = self.alloc(bytes.len())?;
+        let mut buf = self.alloc_fresh(bytes.len())?;
         buf.copy_from_host(bytes).w()?;
         Ok(buf)
     }
 
     pub(crate) fn with_blas<R>(&self, f: impl FnOnce(&RocBlas) -> Result<R>) -> Result<R> {
         self.set_current()?;
+        if let Some(blas) = hip_runtime::graph::blas() {
+            return f(&blas);
+        }
         let mut blas = self.inner.blas.lock().unwrap();
         if blas.is_none() {
             *blas = Some(RocBlas::new().w()?);

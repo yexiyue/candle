@@ -154,6 +154,17 @@ pub fn free_failures() -> usize {
 impl<T> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            if crate::graph::capturing() {
+                let buf = DeviceBuffer::<u8> {
+                    ptr: self.ptr,
+                    len: self.len * std::mem::size_of::<T>(),
+                    device: self.device,
+                    stream_ordered: self.stream_ordered,
+                    _phantom: PhantomData,
+                };
+                crate::graph::retain(buf);
+                return;
+            }
             // Bind the allocating adapter before freeing on its ordered default stream.
             // On driver failure a leak is safer than reusing a pending allocation.
             let mut previous = 0;
@@ -268,6 +279,12 @@ pub unsafe fn memcpy_htod(dst: *mut c_void, src: *const c_void, bytes: usize) ->
 /// # Safety
 /// `src` must be a device allocation of at least `bytes` bytes, `dst` a writable host region.
 pub unsafe fn memcpy_dtoh(dst: *mut c_void, src: *const c_void, bytes: usize) -> Result<()> {
+    if crate::graph::capturing() {
+        return Err(crate::error::HipError::HipRuntimeError {
+            code: 1,
+            msg: "host read in graph capture".into(),
+        });
+    }
     if bytes == 0 {
         return Ok(());
     }
@@ -285,6 +302,15 @@ pub unsafe fn memcpy_dtoh(dst: *mut c_void, src: *const c_void, bytes: usize) ->
 /// # Safety
 /// Both pointers must be device allocations of at least `bytes` bytes.
 pub unsafe fn memcpy_dtod(dst: *mut c_void, src: *const c_void, bytes: usize) -> Result<()> {
+    if bytes > 0 && crate::graph::capturing() {
+        return check_hip(hip_runtime::hipMemcpyAsync(
+            dst,
+            src,
+            bytes,
+            hipMemcpyKind::hipMemcpyDeviceToDevice,
+            crate::graph::stream(),
+        ));
+    }
     if bytes == 0 {
         return Ok(());
     }
@@ -301,6 +327,14 @@ pub unsafe fn memcpy_dtod(dst: *mut c_void, src: *const c_void, bytes: usize) ->
 pub unsafe fn memset(dst: *mut c_void, value: u8, bytes: usize) -> Result<()> {
     if bytes == 0 {
         return Ok(());
+    }
+    if crate::graph::capturing() {
+        return check_hip(hip_runtime::hipMemsetAsync(
+            dst,
+            value as i32,
+            bytes,
+            crate::graph::stream(),
+        ));
     }
     check_hip(hip_runtime::hipMemset(dst, value as i32, bytes))
 }

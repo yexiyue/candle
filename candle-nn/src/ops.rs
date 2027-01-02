@@ -47,6 +47,15 @@ pub fn silu(xs: &Tensor) -> Result<Tensor> {
     xs.silu()
 }
 
+/// SwiGLU for separate projections, including independently quantized weights.
+pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "rocm")]
+    if let Some(y) = candle::rocm_backend::fused::silu_mul(gate, up)? {
+        return Ok(y);
+    }
+    gate.silu()? * up
+}
+
 pub fn swiglu(xs: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "rocm")]
     if let Some(y) = candle::rocm_backend::fused::swiglu(xs)? {

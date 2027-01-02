@@ -186,3 +186,84 @@ fn exact_size_reuse_drains_on_sync() -> Result<()> {
     assert_eq!(counters().free_failures, before.free_failures);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires ROCm hardware"]
+fn graph_input_offsets_outputs_cleanup_and_failure() -> Result<()> {
+    use candle_core::rocm_backend::RocmReplay;
+    let d = device()?;
+    let input = Tensor::new(&[0f32, 2., -3., 4.], &d)?.narrow(0, 1, 2)?;
+    let op = |x: &[Tensor]| Ok([x[0].sqr()?, x[0].neg()?]);
+    op(std::slice::from_ref(&input))?;
+    // SAFETY: pure elementwise operations on graph inputs, no external state.
+    let failed = unsafe {
+        RocmReplay::<1>::record(&[&input], |x| {
+            let _ = x[0].sqr()?;
+            candle_core::bail!("interrupted capture")
+        })
+    };
+    assert!(failed.is_err());
+    let mut graph = unsafe { RocmReplay::record(&[&input], op)? };
+    assert!(graph.launch(&[]).is_err());
+    assert!(graph.launch(&[&input.narrow(0, 0, 1)?]).is_err());
+    let [a, b] = graph.launch(&[&input])?;
+    let other = Tensor::new(&[6f32, -7.], &d)?;
+    let [c, e] = graph.launch(&[&other])?;
+    drop(graph);
+    assert_eq!(a.to_vec1::<f32>()?, [4., 9.]);
+    assert_eq!(b.to_vec1::<f32>()?, [-2., 3.]);
+    assert_eq!(c.to_vec1::<f32>()?, [36., 49.]);
+    assert_eq!(e.to_vec1::<f32>()?, [-6., 7.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm hardware"]
+fn q8_wave_and_separate_swiglu() -> Result<()> {
+    use candle_core::{
+        quantized::{GgmlDType, QMatMul, QTensor},
+        Module,
+    };
+    let d = device()?;
+    for k in [256, 288, 1024] {
+        let data = |n| {
+            (0..n)
+                .map(|i| ((i * 17 % 101) as f32 - 50.) / 128.)
+                .collect::<Vec<_>>()
+        };
+        let w = Tensor::from_vec(data(7 * k), (7, k), &Device::Cpu)?;
+        let q = QTensor::quantize_onto(&w, GgmlDType::Q8_0, &d)?;
+        let reference = q.dequantize(&Device::Cpu)?.t()?.contiguous()?;
+        let layer = QMatMul::from_qtensor(q)?;
+        for rows in [1, 2, 8] {
+            let input =
+                Tensor::from_vec(data((rows + 1) * k), (rows + 1, k), &d)?.narrow(0, 1, rows)?;
+            let expected = input.to_device(&Device::Cpu)?.matmul(&reference)?;
+            let y = layer.forward(&input)?;
+            assert!(
+                (y.to_device(&Device::Cpu)? - &expected)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?
+                    < 0.001
+            );
+            let half = layer.forward(&input.to_dtype(DType::F16)?)?;
+            assert_eq!(
+                half.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                y.to_dtype(DType::F16)?
+                    .to_dtype(DType::F32)?
+                    .to_vec2::<f32>()?
+            );
+            for gate in [y, half] {
+                let up = gate.neg()?;
+                let actual = fused::silu_mul(&gate, &up)?.unwrap();
+                let eager = (gate.silu()? * up)?;
+                assert_eq!(
+                    actual.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                    eager.to_dtype(DType::F32)?.to_vec2::<f32>()?
+                );
+            }
+        }
+    }
+    Ok(())
+}

@@ -41,6 +41,9 @@ fn op(t: bool) -> rocblas::rocblas_operation {
 }
 
 impl RocBlas {
+    pub(crate) fn bind_capture(&self, stream: *mut std::ffi::c_void) -> Result<()> {
+        check_rocblas(unsafe { rocblas::rocblas_set_stream(self.handle, stream) })
+    }
     pub fn new() -> Result<Self> {
         let mut handle = std::ptr::null_mut();
         check_rocblas(unsafe { rocblas::rocblas_create_handle(&mut handle) })?;

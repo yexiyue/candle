@@ -74,6 +74,14 @@ fn dispatch(
     )))
 }
 
+/// Separate gate and up projections. Retain the intermediate SiLU rounding.
+pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Option<Tensor>> {
+    if gate.shape() != up.shape() || gate.dtype() != up.dtype() {
+        return Ok(None);
+    }
+    dispatch(gate, Some(up), "silu_mul", gate.shape().clone(), &[], &[])
+}
+
 pub fn masked_sign_scale(x: &Tensor, mask: &Tensor, pos: f32, neg: f32) -> Result<Option<Tensor>> {
     if x.dtype() != DType::F32
         || mask.dtype() != DType::F32

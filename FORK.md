@@ -193,3 +193,7 @@ tuning identity distinguish the paths. F32 speech rounding follows the fused
 kernel policy. Quantized storage has a single mapped or device-local owner.
 The sync, TTS, ops and indexing suites passed 30 device tests on this adapter
 and on macOS MoltenVK, including a new half boundary test.
+
+The experimental ROCm path also supports fixed-shape HIP graph replay,
+separate-projection SiLU multiplication and small-batch Q8_0 wave reduction.
+See [ownership, counters and rollback](rocm/README.md#固定形状回放与量化).

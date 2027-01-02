@@ -246,20 +246,38 @@ impl QRocmStorage {
         dst_dims.push(n);
         let dst_shape = Shape::from(dst_dims);
         let in_dtype = storage.dtype();
+        let rows = src_shape.elem_count() / k;
+        static WAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let wave = self.dtype == GgmlDType::Q8_0
+            && k >= 256
+            && rows <= QMV_MAX_ROWS
+            && *WAVE.get_or_init(|| std::env::var("CANDLE_ROCM_Q8_WAVE").as_deref() != Ok("0"));
+        let half = wave && in_dtype == DType::F16 && layout.is_contiguous();
         let x_owned;
-        let x_ptr: *const u8 = if in_dtype == DType::F32 && layout.is_contiguous() {
+        let x_ptr: *const u8 = if half {
+            unsafe { storage.device_ptr().add(layout.start_offset() * 2) }
+        } else if in_dtype == DType::F32 && layout.is_contiguous() {
             unsafe { storage.device_ptr().add(layout.start_offset() * 4) }
         } else {
             x_owned = storage.to_dtype(layout, DType::F32)?;
             x_owned.device_ptr()
         };
-        let rows = src_shape.elem_count() / k;
         let out = self.device.alloc(rows * n * 4)?;
         if rows > 0 && n > 0 {
             if rows <= QMV_MAX_ROWS {
-                let name = format!("qmv_{}", type_suffix(self.dtype));
+                let name = if half {
+                    "q8_wave_f16".into()
+                } else if wave {
+                    "q8_wave_f32".into()
+                } else {
+                    format!("qmv_{}", type_suffix(self.dtype))
+                };
                 let func = self.device.get_func(Module::Quantized, &name)?;
-                let block = k.next_power_of_two().clamp(32, 256) as u32;
+                let block = if wave {
+                    32
+                } else {
+                    k.next_power_of_two().clamp(32, 256) as u32
+                };
                 let mut args = LaunchArgs::new();
                 args.ptr(self.data.as_ptr())
                     .ptr(x_ptr)

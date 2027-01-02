@@ -58,6 +58,7 @@ macro_rules! api {
  }
 }
 api! {
+    pub fn rocblas_set_stream(handle: rocblas_handle, stream: *mut c_void) -> rocblas_status;
     pub fn rocblas_create_handle(handle: *mut rocblas_handle) -> rocblas_status;
     pub fn rocblas_destroy_handle(handle: rocblas_handle) -> rocblas_status;
 

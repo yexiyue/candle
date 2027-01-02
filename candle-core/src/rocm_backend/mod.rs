@@ -5,6 +5,8 @@
 //! runs through qualified rocBLAS or the HIP implementation on the same device.
 mod device;
 pub mod fused;
+mod replay;
+pub use replay::RocmReplay;
 pub(crate) mod kernels;
 pub(crate) mod storage;
 pub(crate) mod utils;
@@ -98,6 +100,7 @@ mod probe;
 pub use probe::verify;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+static REPLAYS: AtomicUsize = AtomicUsize::new(0);
 static DISPATCH: AtomicUsize = AtomicUsize::new(0);
 static BLAS: AtomicUsize = AtomicUsize::new(0);
 static SYNCS: AtomicUsize = AtomicUsize::new(0);
@@ -105,6 +108,7 @@ static SYNCS: AtomicUsize = AtomicUsize::new(0);
 /// Process-wide counters. Explicit synchronizations do not include blocking copies.
 #[derive(Clone, Copy, Debug)]
 pub struct Counters {
+    pub graph_launch: usize,
     pub hip_dispatch: usize,
     pub rocblas: usize,
     pub sync: usize,
@@ -128,6 +132,7 @@ pub fn counters() -> Counters {
         live_buffer_bytes,
         peak_buffer_bytes,
         free_failures: hip_runtime::memory::free_failures(),
+        graph_launch: REPLAYS.load(Ordering::Relaxed),
         hip_dispatch: DISPATCH.load(Ordering::Relaxed),
         rocblas: BLAS.load(Ordering::Relaxed),
         sync: SYNCS.load(Ordering::Relaxed),

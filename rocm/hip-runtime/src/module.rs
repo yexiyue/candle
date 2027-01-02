@@ -86,7 +86,7 @@ impl HipModule {
             block.1,
             block.2,
             shared_mem,
-            std::ptr::null_mut(),
+            crate::graph::stream(),
             params.as_mut_ptr(),
             std::ptr::null_mut(),
         ))

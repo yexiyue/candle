@@ -296,3 +296,52 @@ QUANT_FNS(DqQ4K, q4k)
 QUANT_FNS(DqQ5K, q5k)
 QUANT_FNS(DqQ6K, q6k)
 QUANT_FNS(DqQ8K, q8k)
+
+// One logical wave per output. Preserve the 256-thread kernel's eight
+// independent partial sums per lane and its exact binary reduction tree.
+template <bool Half>
+DEVFN void q8_wave(const uint8_t *w, const uint8_t *x, float *y, size_t k, size_t n, size_t batch) {
+    const size_t lane = threadIdx.x;
+    const size_t b = blockIdx.y;
+    if (b >= batch) return;
+    for (size_t r = blockIdx.x; r < n; r += gridDim.x) {
+        const uint8_t *row = w + r * (k / 32) * 34;
+        float a[8] = {};
+        for (size_t offset = 0; offset < k; offset += 256) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                size_t i = offset + 32 * j + lane;
+                if (i < k) {
+                    size_t idx = b * k + i;
+                    float v = Half ? rd_f16(x + 2 * idx) : reinterpret_cast<const float *>(x)[idx];
+                    a[j] += deq_at<DqQ8_0>(row, i) * v;
+                }
+            }
+        }
+        float sum = ((a[0]+a[4])+(a[2]+a[6])) + ((a[1]+a[5])+(a[3]+a[7]));
+#ifndef CANDLE_ROCM_MOCK
+#pragma unroll
+        for (int s = 16; s; s >>= 1) sum += __shfl_down(sum, s, 32);
+#else
+        HIP_DYNAMIC_SHARED(unsigned char, raw)
+        float *tmp = reinterpret_cast<float *>(raw);
+        tmp[lane] = sum;
+        __syncthreads();
+        for (int s = 16; s; s >>= 1) {
+            if (lane < s) tmp[lane] += tmp[lane+s];
+            __syncthreads();
+        }
+        sum = tmp[0];
+        __syncthreads();
+#endif
+        if (!lane) y[b*n+r] = sum;
+    }
+}
+extern "C" __global__ void q8_wave_f32(const uint8_t *w, const uint8_t *x, float *y, size_t k, size_t n, size_t b) {
+    q8_wave<false>(w, x, y, k, n, b);
+}
+CANDLE_REGISTER(q8_wave_f32)
+extern "C" __global__ void q8_wave_f16(const uint8_t *w, const uint8_t *x, float *y, size_t k, size_t n, size_t b) {
+    q8_wave<true>(w, x, y, k, n, b);
+}
+CANDLE_REGISTER(q8_wave_f16)

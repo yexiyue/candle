@@ -6,6 +6,9 @@
 #define KERNEL(name) extern "C" __global__ void name
 #define EACH for(size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(blockDim.x)*gridDim.x)
 #define INSTANTIATE(T, tag) \
+KERNEL(silu_mul_##tag)(size_t n,const T* gate,const T* up,T* out) { \
+    EACH { const float v=float(gate[i]); const T act=T(v/(1.f+expf(-v))); \
+        out[i]=T(float(act)*float(up[i])); } } \
 KERNEL(swiglu_##tag)(size_t n, const T* x, T* out, size_t width) { \
     EACH swiglu(i,x,out,width); } \
 KERNEL(snake_##tag)(size_t n,const T* x,const float* p,T* out,size_t time,size_t channels) { \
